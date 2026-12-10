@@ -52,6 +52,7 @@ export function AdminDashboard() {
   const [configurationError, setConfigurationError] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState("");
   const [busy, setBusy] = useState(false);
   const [queryInput, setQueryInput] = useState("");
@@ -166,6 +167,8 @@ export function AdminDashboard() {
     setBusy(true);
     try {
       await signInWithEmailAndPassword(getClientAuth(), email.trim(), password);
+      setPassword("");
+      setShowPassword(false);
     } catch (error) {
       setLoginError(
         error instanceof Error ? error.message : "Sign-in failed.",
@@ -178,6 +181,8 @@ export function AdminDashboard() {
   async function handleSignOut() {
     await signOut(getClientAuth());
     setSelectedUser(null);
+    setPassword("");
+    setShowPassword(false);
   }
 
   async function updateActivation(active: boolean) {
@@ -317,13 +322,39 @@ export function AdminDashboard() {
             </label>
             <label>
               Password
-              <input
-                autoComplete="current-password"
-                required
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-              />
+              <div className="password-field">
+                <input
+                  autoComplete="current-password"
+                  id="admin-password"
+                  required
+                  type={showPassword ? "text" : "password"}
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+                <button
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  aria-pressed={showPassword}
+                  className="password-toggle"
+                  onClick={() => setShowPassword((visible) => !visible)}
+                  type="button"
+                >
+                  <svg
+                    aria-hidden="true"
+                    fill="none"
+                    height="20"
+                    stroke="currentColor"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="1.8"
+                    viewBox="0 0 24 24"
+                    width="20"
+                  >
+                    <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+                    <circle cx="12" cy="12" r="3" />
+                    {showPassword && <path d="m3 3 18 18" />}
+                  </svg>
+                </button>
+              </div>
             </label>
             <button disabled={busy || Boolean(configurationError)}>
               {busy ? "Signing in…" : "Sign in"}

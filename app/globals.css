@@ -155,8 +155,35 @@ h2 {
   margin-top: 26px;
 }
 
-.login-form button {
+.login-form > button {
   margin-top: 4px;
+}
+
+.password-field {
+  position: relative;
+}
+
+.password-field input {
+  padding-right: 52px;
+}
+
+.password-field .password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  display: grid;
+  width: 38px;
+  min-height: 34px;
+  padding: 0;
+  place-items: center;
+  transform: translateY(-50%);
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.password-field .password-toggle:hover:not(:disabled) {
+  transform: translateY(-50%);
 }
 
 .dashboard-shell {
