@@ -39,6 +39,13 @@ function getAdminApp() {
   ) {
     throw new AdminApiError("The server Firebase service account is incomplete.", 500);
   }
+  const webProjectId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
+  if (webProjectId && serviceAccount.project_id !== webProjectId) {
+    throw new AdminApiError(
+      "The Firebase web configuration and service account must use the same project.",
+      500,
+    );
+  }
 
   return initializeApp(
     {
@@ -59,11 +66,19 @@ export async function requireAdmin(request: Request) {
     : "";
   if (!token) throw new AdminApiError("Sign in is required.", 401);
 
+  const app = getAdminApp();
   let decodedToken;
   try {
-    decodedToken = await getAuth(getAdminApp()).verifyIdToken(token, true);
-  } catch {
-    throw new AdminApiError("Your session is invalid or expired. Sign in again.", 401);
+    decodedToken = await getAuth(app).verifyIdToken(token, true);
+  } catch (error) {
+    console.error(
+      "[tapflow-admin-api] Firebase ID token verification failed:",
+      error instanceof Error ? error.message : "Unknown verification error.",
+    );
+    throw new AdminApiError(
+      "Your session is invalid or expired. Sign in again, and check that Vercel uses the same Firebase project as the app.",
+      401,
+    );
   }
 
   const email = decodedToken.email?.trim().toLowerCase();
