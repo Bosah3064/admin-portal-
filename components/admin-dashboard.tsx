@@ -63,6 +63,7 @@ export function AdminDashboard() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
   const [expiresOn, setExpiresOn] = useState(defaultExpiryDate);
+  const [deletionConfirmation, setDeletionConfirmation] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [reloadCounter, setReloadCounter] = useState(0);
@@ -156,6 +157,7 @@ export function AdminDashboard() {
       selectedUser?.subscription?.expiryDate?.slice(0, 10) ??
         defaultExpiryDate(),
     );
+    setDeletionConfirmation("");
   }, [selectedUser]);
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
@@ -234,6 +236,54 @@ export function AdminDashboard() {
     } catch (error) {
       setActionError(
         error instanceof Error ? error.message : "Could not update access.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteAccount() {
+    if (!authUser || !selectedUser) return;
+    if (deletionConfirmation !== selectedUser.uid) {
+      setActionError("Type the exact Firebase UID to confirm deletion.");
+      return;
+    }
+    if (
+      !window.confirm(
+        `Permanently delete ${selectedUser.email || selectedUser.uid} and its Firebase account?`,
+      )
+    ) {
+      return;
+    }
+
+    setBusy(true);
+    setActionError("");
+    setNotice("");
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch(
+        `/api/admin/users/${encodeURIComponent(selectedUser.uid)}`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ confirmUid: selectedUser.uid }),
+        },
+      );
+      const result = await responseJson<{ message: string }>(response);
+      setNotice(result.message);
+      setUsers((previous) =>
+        previous.filter((item) => item.uid !== selectedUser.uid),
+      );
+      setSelectedUser(null);
+      setDeletionConfirmation("");
+      setCursor(null);
+      setReloadCounter((value) => value + 1);
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : "Could not delete the account.",
       );
     } finally {
       setBusy(false);
@@ -471,6 +521,36 @@ export function AdminDashboard() {
                   or cancel a Google Play purchase.
                 </p>
               </div>
+              <details className="delete-account">
+                <summary>Delete account and data</summary>
+                <p>
+                  Permanently deletes the Firebase account, profile, and
+                  account data. Non-payment records are removed; paid receipts
+                  are retained without account identifiers. This cannot cancel
+                  or refund Google Play billing, or erase saved automations
+                  and app-lock data stored on the user&apos;s device.
+                </p>
+                <label>
+                  Type this Firebase UID to confirm
+                  <input
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={deletionConfirmation}
+                    onChange={(event) =>
+                      setDeletionConfirmation(event.target.value)
+                    }
+                  />
+                </label>
+                <button
+                  className="button-danger"
+                  disabled={
+                    busy || deletionConfirmation !== selectedUser.uid
+                  }
+                  onClick={deleteAccount}
+                >
+                  Permanently delete account
+                </button>
+              </details>
             </>
           ) : (
             <div className="detail-empty">

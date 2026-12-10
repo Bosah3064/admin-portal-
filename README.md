@@ -51,13 +51,24 @@ use the service account and do not require client write permissions.
 - Deactivation sets the profile's `is_pro` flag to `false` and marks the
   current subscription revoked. The mobile app's Firestore listeners apply
   the change while online.
+- Account deletion disables and deletes the Firebase Auth account, deletes
+  the user's Firestore profile and subcollections, removes team membership and
+  promo redemption references, and deletes non-payment receipts. Paid receipt
+  records are retained with account identifiers and purchase tokens removed.
+  A minimal UID-hash tombstone and deletion audit event prevent old sessions
+  from recreating the account. This cannot cancel or refund Google Play billing
+  or erase saved automations and app-lock data stored on the user's device.
 - Manual actions control Tapflow access only. They do not charge, refund, or
   cancel a Google Play subscription.
 
 All writes are made by the server with Firebase Admin SDK privileges and are
 not allowed through a browser-side Firestore client.
+Account deletion cannot remotely erase saved automations or an app-lock PIN
+stored on a user's device.
 
 The dashboard stats query requires a Firestore collection-group index on
 `subscription` with `isAutoRenewing` ascending and `expiryDate` ascending.
 Deploy that index to the shared Firebase project while preserving its existing
-Firestore indexes.
+Firestore indexes. Also deploy the updated `firestore.rules` from the Tapflow
+app repository to the same Firebase project so deleted-account tombstones are
+enforced for existing Firebase sessions.
