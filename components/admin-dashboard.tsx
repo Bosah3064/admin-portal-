@@ -528,7 +528,8 @@ export function AdminDashboard() {
                   account data. Non-payment records are removed; paid receipts
                   are retained without account identifiers. This cannot cancel
                   or refund Google Play billing, or erase saved automations
-                  and app-lock data stored on the user&apos;s device.
+                  and app-lock data stored on the user&apos;s device. Deploy the
+                  updated Firestore rules before using this action.
                 </p>
                 <label>
                   Type this Firebase UID to confirm
