@@ -1,0 +1,141 @@
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { NextResponse } from "next/server";
+
+export class AdminApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+function getAdminApp() {
+  const existing = getApps().find((app) => app.name === "tapflow-admin");
+  if (existing) return existing;
+
+  const serializedAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!serializedAccount) {
+    throw new AdminApiError("The server Firebase service account is not configured.", 500);
+  }
+
+  let serviceAccount: {
+    project_id?: string;
+    client_email?: string;
+    private_key?: string;
+  };
+  try {
+    serviceAccount = JSON.parse(serializedAccount);
+  } catch {
+    throw new AdminApiError("The server Firebase service account is invalid JSON.", 500);
+  }
+
+  if (
+    !serviceAccount.project_id ||
+    !serviceAccount.client_email ||
+    !serviceAccount.private_key
+  ) {
+    throw new AdminApiError("The server Firebase service account is incomplete.", 500);
+  }
+
+  return initializeApp(
+    {
+      credential: cert({
+        projectId: serviceAccount.project_id,
+        clientEmail: serviceAccount.client_email,
+        privateKey: serviceAccount.private_key.replace(/\\n/g, "\n"),
+      }),
+    },
+    "tapflow-admin",
+  );
+}
+
+export async function requireAdmin(request: Request) {
+  const authorization = request.headers.get("authorization");
+  const token = authorization?.startsWith("Bearer ")
+    ? authorization.slice("Bearer ".length)
+    : "";
+  if (!token) throw new AdminApiError("Sign in is required.", 401);
+
+  let decodedToken;
+  try {
+    decodedToken = await getAuth(getAdminApp()).verifyIdToken(token, true);
+  } catch {
+    throw new AdminApiError("Your session is invalid or expired. Sign in again.", 401);
+  }
+
+  const email = decodedToken.email?.trim().toLowerCase();
+  const allowedEmails = new Set(
+    (process.env.ADMIN_EMAILS ?? "")
+      .split(",")
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (!email || decodedToken.email_verified !== true || !allowedEmails.has(email)) {
+    throw new AdminApiError("This Firebase account is not an authorized admin.", 403);
+  }
+
+  return {
+    email,
+    auth: getAuth(getAdminApp()),
+    db: getFirestore(getAdminApp()),
+  };
+}
+
+export async function withAdmin(
+  request: Request,
+  handler: (admin: Awaited<ReturnType<typeof requireAdmin>>) => Promise<unknown>,
+) {
+  try {
+    const admin = await requireAdmin(request);
+    return NextResponse.json(await handler(admin), {
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (error) {
+    if (error instanceof AdminApiError) {
+      return NextResponse.json(
+        { error: error.message },
+        {
+          status: error.status,
+          headers: { "Cache-Control": "no-store" },
+        },
+      );
+    }
+    console.error("[tapflow-admin-api] Request failed:", error);
+    return NextResponse.json(
+      { error: "The admin request failed. Check the server logs." },
+      { status: 500, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+}
+
+export function subscriptionIsActive(subscription: Record<string, unknown> | null) {
+  if (
+    !subscription ||
+    (typeof subscription.status === "string" &&
+      subscription.status.toLowerCase() === "revoked")
+  ) {
+    return false;
+  }
+  const rawExpiry = subscription.expiryDate ?? subscription.expiry_date;
+  if (!rawExpiry) return false;
+
+  const expiry =
+    typeof rawExpiry === "string"
+      ? new Date(rawExpiry)
+      : rawExpiry instanceof Date
+        ? rawExpiry
+        : rawExpiry instanceof Timestamp
+          ? rawExpiry.toDate()
+          : null;
+  if (!expiry || Number.isNaN(expiry.getTime())) return false;
+
+  const gracePeriod =
+    subscription.isAutoRenewing === true ||
+    subscription.is_auto_renewing === true
+      ? 3 * 24 * 60 * 60 * 1000
+      : 0;
+  return Date.now() <= expiry.getTime() + gracePeriod;
+}
