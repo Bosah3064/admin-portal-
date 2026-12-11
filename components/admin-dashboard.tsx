@@ -1,7 +1,9 @@
 "use client";
 
 import {
-  onAuthStateChanged,
+  onIdTokenChanged,
+  reload,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signOut,
   type User,
@@ -67,12 +69,13 @@ export function AdminDashboard() {
   const [deletionConfirmation, setDeletionConfirmation] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [verificationMessage, setVerificationMessage] = useState("");
   const [reloadCounter, setReloadCounter] = useState(0);
 
   useEffect(() => {
     try {
       const auth = getClientAuth();
-      return onAuthStateChanged(auth, setAuthUser);
+      return onIdTokenChanged(auth, setAuthUser);
     } catch (error) {
       setConfigurationError(
         error instanceof Error ? error.message : "Firebase is not configured.",
@@ -89,9 +92,10 @@ export function AdminDashboard() {
   }, [queryInput]);
 
   useEffect(() => {
-    if (!authUser) {
+    if (!authUser || !authUser.emailVerified) {
       setUsers([]);
       setStats(null);
+      setActionError("");
       return;
     }
 
@@ -183,6 +187,51 @@ export function AdminDashboard() {
     setSelectedUser(null);
     setPassword("");
     setShowPassword(false);
+  }
+
+  async function resendVerificationEmail() {
+    if (!authUser) return;
+    setBusy(true);
+    setActionError("");
+    setVerificationMessage("");
+    try {
+      await sendEmailVerification(authUser);
+      setVerificationMessage(
+        `A verification link was sent to ${authUser.email ?? "your email"}. Open it, then return here and check your status.`,
+      );
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not send the verification email.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshVerificationStatus() {
+    if (!authUser) return;
+    setBusy(true);
+    setActionError("");
+    setVerificationMessage("");
+    try {
+      await reload(authUser);
+      await authUser.getIdToken(true);
+      if (!getClientAuth().currentUser?.emailVerified) {
+        setVerificationMessage(
+          "Firebase still reports this email as unverified. Open the verification link before checking again.",
+        );
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not refresh the email verification status.",
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function updateActivation(active: boolean) {
@@ -395,6 +444,31 @@ export function AdminDashboard() {
           </p>
         </div>
       </section>
+
+      {!authUser.emailVerified && (
+        <section className="panel" aria-live="polite">
+          <h2>Verify your admin email</h2>
+          <p className="muted">
+            Firebase reports {authUser.email || "this account"} as unverified.
+            Verify the address to access the admin portal.
+          </p>
+          <div className="activation-form">
+            <button disabled={busy} onClick={resendVerificationEmail}>
+              Resend verification email
+            </button>
+            <button
+              className="button-secondary"
+              disabled={busy}
+              onClick={refreshVerificationStatus}
+            >
+              I verified it — check again
+            </button>
+          </div>
+          {verificationMessage && (
+            <p className="alert success">{verificationMessage}</p>
+          )}
+        </section>
+      )}
 
       <section className="stat-grid" aria-label="Account totals">
         <article className="stat-card">
