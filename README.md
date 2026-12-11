@@ -60,15 +60,34 @@ use the service account and do not require client write permissions.
   or erase saved automations and app-lock data stored on the user's device.
 - Manual actions control Tapflow access only. They do not charge, refund, or
   cancel a Google Play subscription.
+- **In-app messages** lets admins edit the price-change banner and the current
+  announcement shown on the app home screen, including active status and
+  optional start/end times. These are not push notifications.
 
-All writes are made by the server with Firebase Admin SDK privileges and are
-not allowed through a browser-side Firestore client.
+Portal administration writes are made by the server with Firebase Admin SDK
+privileges. The mobile app writes only its own validated automation settings
+through Firestore rules; browser code never receives the service-account key.
 Account deletion cannot remotely erase saved automations or an app-lock PIN
 stored on a user's device.
 
-The dashboard stats query requires a Firestore collection-group index on
-`subscription` with `isAutoRenewing` ascending and `expiryDate` ascending.
-Deploy that index to the shared Firebase project while preserving its existing
-Firestore indexes. Also deploy the updated `firestore.rules` from the Tapflow
-app repository to the same Firebase project so deleted-account tombstones are
-enforced for existing Firebase sessions.
+## Account history
+
+- Payment history is read from `users/{uid}/payment_history`.
+- Saved automations appear after the user opens the app while signed in. The
+  app mirrors settings to `users/{uid}/automations` and applies admin edits
+  while connected. Admin deletion removes the automation from the app on its
+  next Firestore update. Touch coordinates stay local and are not uploaded.
+  Remote start/stop is not supported.
+- Deploy the latest `firestore.rules` from the Tapflow app repository to the
+  shared Firebase project. These rules restrict automation settings writes to
+  the owner and reads to the owner or authorized Firebase admins. Previously
+  saved local automations are mirrored when the user next opens the app while
+  signed in.
+- The dashboard stats query no longer needs the `subscription` composite index
+  for its grace-period count. Preserve other indexes already used by the
+  project when deploying `firestore.indexes.json`.
+- Deploy the updated Firestore rules so deleted-account tombstones and the
+  automation settings synchronization permissions are enforced for clients.
+- Price-change banners and in-app announcements are editable in the portal's
+  **In-app messages** section. They appear in the app home screen; push
+  notifications are not configured.

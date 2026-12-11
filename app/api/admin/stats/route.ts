@@ -18,17 +18,25 @@ export async function GET(request: Request) {
             .get(),
           db
             .collectionGroup("subscription")
-            .where("isAutoRenewing", "==", true)
             .where("expiryDate", ">", gracePeriodStart)
             .where("expiryDate", "<=", nowIso)
-            .count()
             .get(),
         ]);
+      const autoRenewingGracePeriodCount = gracePeriodSubscriptions.docs.filter(
+        (subscription) => {
+          const data = subscription.data();
+          return (
+            data.isAutoRenewing === true &&
+            data.status !== "revoked" &&
+            data.status !== "REVOKED"
+          );
+        },
+      ).length;
       return {
         totalUsers: usersSnapshot.data().count,
         activeSubscriptions:
           currentSubscriptions.data().count +
-          gracePeriodSubscriptions.data().count,
+          autoRenewingGracePeriodCount,
       };
     } catch (error) {
       console.error("[tapflow-admin-api] Could not load dashboard stats:", error);

@@ -28,6 +28,53 @@ type AdminUser = {
 
 type UserResponse = { users: AdminUser[]; nextCursor: string | null };
 type Stats = { totalUsers: number; activeSubscriptions: number };
+type PaymentRecord = {
+  id: string;
+  plan: string;
+  amount: string;
+  paymentMethod: string;
+  status: string;
+  purchasedAt: string | null;
+};
+type AutomationRecord = {
+  id: string;
+  name: string;
+  clickIntervalValue: number | null;
+  clickIntervalUnit: string | null;
+  longPressDurationValue: number | null;
+  longPressDurationUnit: string | null;
+  clickType: string | null;
+  clickButton: string | null;
+  stopCondition: string | null;
+  stopAfterClicks: number | null;
+  stopAfterDurationValue: number | null;
+  stopAfterDurationUnit: string | null;
+  activationMode: string | null;
+  maxRuntimeSeconds: number | null;
+  startCountdown: number | null;
+  tapPointCount: number;
+  updatedAt: string | null;
+};
+type AppMessageConfig = {
+  isActive: boolean;
+  title: string;
+  message: string;
+  startAt: string | null;
+  endAt: string | null;
+  buttonText?: string;
+};
+type AppConfigResponse = {
+  priceChange: AppMessageConfig;
+  announcement: AppMessageConfig;
+};
+
+const emptyMessageConfig: AppMessageConfig = {
+  isActive: false,
+  title: "",
+  message: "",
+  startAt: null,
+  endAt: null,
+};
 
 async function responseJson<T>(response: Response): Promise<T> {
   const body = (await response.json()) as T & { error?: string };
@@ -49,6 +96,115 @@ function defaultExpiryDate() {
   return date.toISOString().slice(0, 10);
 }
 
+function dateTimeLocalValue(value: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+    .toISOString()
+    .slice(0, 16);
+}
+
+function AppMessageEditor({
+  title,
+  kind,
+  config,
+  saving,
+  onChange,
+  onSave,
+}: {
+  title: string;
+  kind: "priceChange" | "announcement";
+  config: AppMessageConfig;
+  saving: boolean;
+  onChange: (value: AppMessageConfig) => void;
+  onSave: (kind: "priceChange" | "announcement", value: AppMessageConfig) => void;
+}) {
+  function setDate(field: "startAt" | "endAt", value: string) {
+    const date = value ? new Date(value) : null;
+    onChange({
+      ...config,
+      [field]: date && !Number.isNaN(date.getTime()) ? date.toISOString() : null,
+    });
+  }
+
+  return (
+    <form
+      className="app-message-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave(kind, config);
+      }}
+    >
+      <label className="checkbox-label">
+        <input
+          checked={config.isActive}
+          onChange={(event) =>
+            onChange({ ...config, isActive: event.target.checked })
+          }
+          type="checkbox"
+        />
+        Active
+      </label>
+      <label>
+        Title
+        <input
+          maxLength={100}
+          required={config.isActive}
+          value={config.title}
+          onChange={(event) =>
+            onChange({ ...config, title: event.target.value })
+          }
+        />
+      </label>
+      <label>
+        Message
+        <textarea
+          maxLength={1000}
+          rows={3}
+          value={config.message}
+          onChange={(event) =>
+            onChange({ ...config, message: event.target.value })
+          }
+        />
+      </label>
+      {kind === "priceChange" && (
+        <label>
+          Button text
+          <input
+            maxLength={50}
+            value={config.buttonText ?? ""}
+            onChange={(event) =>
+              onChange({ ...config, buttonText: event.target.value })
+            }
+          />
+        </label>
+      )}
+      <div className="app-message-dates">
+        <label>
+          Start (optional)
+          <input
+            type="datetime-local"
+            value={dateTimeLocalValue(config.startAt)}
+            onChange={(event) => setDate("startAt", event.target.value)}
+          />
+        </label>
+        <label>
+          End (optional)
+          <input
+            type="datetime-local"
+            value={dateTimeLocalValue(config.endAt)}
+            onChange={(event) => setDate("endAt", event.target.value)}
+          />
+        </label>
+      </div>
+      <button disabled={saving}>
+        {saving ? "Saving…" : `Save ${title.toLowerCase()}`}
+      </button>
+    </form>
+  );
+}
+
 export function AdminDashboard() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [configurationError, setConfigurationError] = useState("");
@@ -65,6 +221,20 @@ export function AdminDashboard() {
   const [cursor, setCursor] = useState<string | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
+  const [paymentHistory, setPaymentHistory] = useState<PaymentRecord[]>([]);
+  const [paymentHistoryLoading, setPaymentHistoryLoading] = useState(false);
+  const [paymentHistoryError, setPaymentHistoryError] = useState("");
+  const [automations, setAutomations] = useState<AutomationRecord[]>([]);
+  const [automationsLoading, setAutomationsLoading] = useState(false);
+  const [automationsError, setAutomationsError] = useState("");
+  const [automationActionId, setAutomationActionId] = useState("");
+  const [priceChangeConfig, setPriceChangeConfig] =
+    useState<AppMessageConfig>(emptyMessageConfig);
+  const [announcementConfig, setAnnouncementConfig] =
+    useState<AppMessageConfig>(emptyMessageConfig);
+  const [appConfigLoading, setAppConfigLoading] = useState(false);
+  const [appConfigSaving, setAppConfigSaving] = useState("");
+  const [appConfigError, setAppConfigError] = useState("");
   const [expiresOn, setExpiresOn] = useState(defaultExpiryDate);
   const [deletionConfirmation, setDeletionConfirmation] = useState("");
   const [actionError, setActionError] = useState("");
@@ -163,7 +333,126 @@ export function AdminDashboard() {
         defaultExpiryDate(),
     );
     setDeletionConfirmation("");
+    setPaymentHistory([]);
+    setPaymentHistoryError("");
+    setAutomations([]);
+    setAutomationsError("");
   }, [selectedUser]);
+
+  useEffect(() => {
+    if (!authUser?.emailVerified || !selectedUser) return;
+
+    let cancelled = false;
+    const loadPaymentHistory = async () => {
+      setPaymentHistoryLoading(true);
+      setPaymentHistoryError("");
+      try {
+        const token = await authUser.getIdToken();
+        const response = await fetch(
+          `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/payment-history`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+          },
+        );
+        const result = await responseJson<{ payments: PaymentRecord[] }>(
+          response,
+        );
+        if (!cancelled) setPaymentHistory(result.payments);
+      } catch (error) {
+        if (!cancelled) {
+          setPaymentHistoryError(
+            error instanceof Error
+              ? error.message
+              : "Could not load payment history.",
+          );
+        }
+      } finally {
+        if (!cancelled) setPaymentHistoryLoading(false);
+      }
+    };
+
+    void loadPaymentHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, selectedUser]);
+
+  useEffect(() => {
+    if (!authUser?.emailVerified || !selectedUser) return;
+
+    let cancelled = false;
+    const loadAutomations = async () => {
+      setAutomationsLoading(true);
+      setAutomationsError("");
+      try {
+        const token = await authUser.getIdToken();
+        const response = await fetch(
+          `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/automations`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+          },
+        );
+        const result = await responseJson<{ automations: AutomationRecord[] }>(
+          response,
+        );
+        if (!cancelled) setAutomations(result.automations);
+      } catch (error) {
+        if (!cancelled) {
+          setAutomationsError(
+            error instanceof Error
+              ? error.message
+              : "Could not load saved automations.",
+          );
+        }
+      } finally {
+        if (!cancelled) setAutomationsLoading(false);
+      }
+    };
+
+    void loadAutomations();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, selectedUser]);
+
+  useEffect(() => {
+    if (!authUser?.emailVerified) return;
+
+    let cancelled = false;
+    const loadAppConfig = async () => {
+      setAppConfigLoading(true);
+      setAppConfigError("");
+      try {
+        const token = await authUser.getIdToken();
+        const response = await fetch("/api/admin/app-config", {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        });
+        const result = await responseJson<AppConfigResponse>(response);
+        if (!cancelled) {
+          setPriceChangeConfig(result.priceChange);
+          setAnnouncementConfig(result.announcement);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setAppConfigError(
+            error instanceof Error
+              ? error.message
+              : "Could not load in-app messages.",
+          );
+        }
+      } finally {
+        if (!cancelled) setAppConfigLoading(false);
+      }
+    };
+
+    void loadAppConfig();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, reloadCounter]);
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -293,6 +582,143 @@ export function AdminDashboard() {
       );
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function updateAutomation(
+    event: FormEvent<HTMLFormElement>,
+    automationId: string,
+  ) {
+    event.preventDefault();
+    if (!authUser || !selectedUser) return;
+
+    const formData = new FormData(event.currentTarget);
+    const payload = {
+      name: String(formData.get("name") ?? ""),
+      clickIntervalValue: Number(formData.get("clickIntervalValue")),
+      clickIntervalUnit: String(formData.get("clickIntervalUnit") ?? ""),
+      clickType: String(formData.get("clickType") ?? ""),
+      clickButton: String(formData.get("clickButton") ?? ""),
+      longPressDurationValue: Number(formData.get("longPressDurationValue")),
+      longPressDurationUnit: String(
+        formData.get("longPressDurationUnit") ?? "",
+      ),
+      stopCondition: String(formData.get("stopCondition") ?? ""),
+      stopAfterClicks: Number(formData.get("stopAfterClicks")),
+      stopAfterDurationValue: Number(formData.get("stopAfterDurationValue")),
+      stopAfterDurationUnit: String(
+        formData.get("stopAfterDurationUnit") ?? "",
+      ),
+      activationMode: String(formData.get("activationMode") ?? ""),
+      maxRuntimeSeconds: Number(formData.get("maxRuntimeSeconds")),
+      startCountdown: Number(formData.get("startCountdown")),
+    };
+
+    setAutomationActionId(automationId);
+    setAutomationsError("");
+    setNotice("");
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch(
+        `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/automations/${encodeURIComponent(automationId)}`,
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        },
+      );
+      const result = await responseJson<{ automation: AutomationRecord }>(
+        response,
+      );
+      setAutomations((previous) =>
+        previous.map((item) =>
+          item.id === automationId ? result.automation : item,
+        ),
+      );
+      setNotice(
+        "Automation updated. The user's app applies it when connected; touch points remain on the device.",
+      );
+    } catch (error) {
+      setAutomationsError(
+        error instanceof Error
+          ? error.message
+          : "Could not update the saved automation.",
+      );
+    } finally {
+      setAutomationActionId("");
+    }
+  }
+
+  async function deleteAutomation(automation: AutomationRecord) {
+    if (!authUser || !selectedUser) return;
+    if (
+      !window.confirm(
+        `Delete "${automation.name}" from this account? It will also be removed from the user's app when the app reconnects.`,
+      )
+    ) {
+      return;
+    }
+
+    setAutomationActionId(automation.id);
+    setAutomationsError("");
+    setNotice("");
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch(
+        `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/automations/${encodeURIComponent(automation.id)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      );
+      const result = await responseJson<{ message: string }>(response);
+      setAutomations((previous) =>
+        previous.filter((item) => item.id !== automation.id),
+      );
+      setNotice(result.message);
+    } catch (error) {
+      setAutomationsError(
+        error instanceof Error
+          ? error.message
+          : "Could not delete the saved automation.",
+      );
+    } finally {
+      setAutomationActionId("");
+    }
+  }
+
+  async function saveAppConfig(
+    kind: "priceChange" | "announcement",
+    config: AppMessageConfig,
+  ) {
+    if (!authUser) return;
+    setAppConfigSaving(kind);
+    setAppConfigError("");
+    setActionError("");
+    setNotice("");
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch("/api/admin/app-config", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ kind, ...config }),
+      });
+      const result = await responseJson<{ message: string }>(response);
+      setNotice(result.message);
+    } catch (error) {
+      setAppConfigError(
+        error instanceof Error
+          ? error.message
+          : "Could not save the in-app message.",
+      );
+    } finally {
+      setAppConfigSaving("");
     }
   }
 
@@ -481,6 +907,47 @@ export function AdminDashboard() {
         </article>
       </section>
 
+      <section className="panel app-config-panel">
+        <div className="panel-heading">
+          <div>
+            <h2>In-app messages</h2>
+            <p className="muted">
+              Manage the price-change banner and announcement shown in Tapflow.
+              These are in-app messages, not push notifications.
+            </p>
+          </div>
+        </div>
+        {appConfigError && <p className="alert error">{appConfigError}</p>}
+        {appConfigLoading ? (
+          <p className="muted">Loading message settings…</p>
+        ) : (
+          <div className="app-config-grid">
+            <section>
+              <h3>Price-change banner</h3>
+              <AppMessageEditor
+                title="price-change banner"
+                kind="priceChange"
+                config={priceChangeConfig}
+                saving={appConfigSaving === "priceChange"}
+                onChange={setPriceChangeConfig}
+                onSave={saveAppConfig}
+              />
+            </section>
+            <section>
+              <h3>Announcement notification</h3>
+              <AppMessageEditor
+                title="announcement"
+                kind="announcement"
+                config={announcementConfig}
+                saving={appConfigSaving === "announcement"}
+                onChange={setAnnouncementConfig}
+                onSave={saveAppConfig}
+              />
+            </section>
+          </div>
+        )}
+      </section>
+
       {actionError && <p className="alert error">{actionError}</p>}
       {notice && <p className="alert success">{notice}</p>}
 
@@ -598,6 +1065,280 @@ export function AdminDashboard() {
                   <dd>{formatDate(selectedUser.subscription?.expiryDate ?? null)}</dd>
                 </div>
               </dl>
+              <section className="account-data-section">
+                <h3>Payment history</h3>
+                {paymentHistoryLoading && (
+                  <p className="muted">Loading payment history…</p>
+                )}
+                {paymentHistoryError && (
+                  <p className="alert error">{paymentHistoryError}</p>
+                )}
+                {!paymentHistoryLoading &&
+                  !paymentHistoryError &&
+                  paymentHistory.length === 0 && (
+                    <p className="muted">No payment history was found.</p>
+                  )}
+                {paymentHistory.length > 0 && (
+                  <div className="account-data-list">
+                    {paymentHistory.map((payment) => (
+                      <article key={payment.id} className="account-data-card">
+                        <div className="account-data-heading">
+                          <strong>{payment.plan}</strong>
+                          <span>{payment.amount}</span>
+                        </div>
+                        <span>
+                          {payment.paymentMethod} · {payment.status}
+                        </span>
+                        <span>{formatDate(payment.purchasedAt)}</span>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+              <section className="account-data-section">
+                <h3>Saved automations</h3>
+                <p className="muted">
+                  Edit or delete settings here; changes sync to the app when it
+                  reconnects. Touch coordinates stay on the user’s device.
+                  Starting or stopping an automation remotely is not available.
+                </p>
+                {automationsLoading && (
+                  <p className="muted">Loading saved automations…</p>
+                )}
+                {automationsError && (
+                  <p className="alert error">{automationsError}</p>
+                )}
+                {!automationsLoading &&
+                  !automationsError &&
+                  automations.length === 0 && (
+                    <p className="muted">
+                      No saved automations found. They appear after the user
+                      opens the app while signed in.
+                    </p>
+                  )}
+                {automations.length > 0 && (
+                  <div className="account-data-list">
+                    {automations.map((automation) => (
+                      <article
+                        key={automation.id}
+                        className="account-data-card"
+                      >
+                        <div className="account-data-heading">
+                          <strong>{automation.name}</strong>
+                          <span>
+                            {automation.tapPointCount} touch point
+                            {automation.tapPointCount === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                        <span>
+                          {automation.clickType ?? "Unknown action"} ·{" "}
+                          {automation.clickButton ?? "Unknown gesture"}
+                        </span>
+                        <span>
+                          Interval:{" "}
+                          {automation.clickIntervalValue === null
+                            ? "—"
+                            : `${automation.clickIntervalValue} ${automation.clickIntervalUnit ?? ""}`}
+                          {" · "}
+                          Stop: {automation.stopCondition ?? "—"}
+                        </span>
+                        <span>{formatDate(automation.updatedAt)}</span>
+                        <details className="automation-edit">
+                          <summary>Edit settings</summary>
+                          <form
+                            className="automation-edit-form"
+                            onSubmit={(event) =>
+                              updateAutomation(event, automation.id)
+                            }
+                          >
+                            <label>
+                              Name
+                              <input
+                                name="name"
+                                defaultValue={automation.name}
+                                maxLength={80}
+                                required
+                              />
+                            </label>
+                            <label>
+                              Click interval
+                              <input
+                                name="clickIntervalValue"
+                                type="number"
+                                min={1}
+                                max={60000}
+                                defaultValue={automation.clickIntervalValue ?? 100}
+                                required
+                              />
+                            </label>
+                            <label>
+                              Interval unit
+                              <select
+                                name="clickIntervalUnit"
+                                defaultValue={
+                                  automation.clickIntervalUnit ?? "milliseconds"
+                                }
+                              >
+                                <option value="milliseconds">Milliseconds</option>
+                                <option value="seconds">Seconds</option>
+                                <option value="minutes">Minutes</option>
+                              </select>
+                            </label>
+                            <label>
+                              Action
+                              <select
+                                name="clickType"
+                                defaultValue={automation.clickType ?? "singleTap"}
+                              >
+                                <option value="singleTap">Single tap</option>
+                                <option value="doubleTap">Double tap</option>
+                                <option value="longPress">Long press</option>
+                              </select>
+                            </label>
+                            <label>
+                              Gesture
+                              <select
+                                name="clickButton"
+                                defaultValue={automation.clickButton ?? "tap"}
+                              >
+                                <option value="tap">Tap</option>
+                                <option value="swipeUp">Swipe up</option>
+                                <option value="swipeDown">Swipe down</option>
+                                <option value="swipeLeft">Swipe left</option>
+                                <option value="swipeRight">Swipe right</option>
+                              </select>
+                            </label>
+                            <label>
+                              Long press duration
+                              <input
+                                name="longPressDurationValue"
+                                type="number"
+                                min={1}
+                                max={60000}
+                                defaultValue={
+                                  automation.longPressDurationValue ?? 500
+                                }
+                                required
+                              />
+                            </label>
+                            <label>
+                              Long press unit
+                              <select
+                                name="longPressDurationUnit"
+                                defaultValue={
+                                  automation.longPressDurationUnit ??
+                                  "milliseconds"
+                                }
+                              >
+                                <option value="milliseconds">Milliseconds</option>
+                                <option value="seconds">Seconds</option>
+                                <option value="minutes">Minutes</option>
+                              </select>
+                            </label>
+                            <label>
+                              Stop condition
+                              <select
+                                name="stopCondition"
+                                defaultValue={automation.stopCondition ?? "manual"}
+                              >
+                                <option value="manual">Manual</option>
+                                <option value="afterClicks">After clicks</option>
+                                <option value="afterDuration">After duration</option>
+                              </select>
+                            </label>
+                            <label>
+                              Stop after clicks
+                              <input
+                                name="stopAfterClicks"
+                                type="number"
+                                min={1}
+                                max={1000000}
+                                defaultValue={automation.stopAfterClicks ?? 100}
+                                required
+                              />
+                            </label>
+                            <label>
+                              Stop after duration
+                              <input
+                                name="stopAfterDurationValue"
+                                type="number"
+                                min={1}
+                                max={1000000}
+                                defaultValue={
+                                  automation.stopAfterDurationValue ?? 30
+                                }
+                                required
+                              />
+                            </label>
+                            <label>
+                              Stop duration unit
+                              <select
+                                name="stopAfterDurationUnit"
+                                defaultValue={
+                                  automation.stopAfterDurationUnit ?? "seconds"
+                                }
+                              >
+                                <option value="milliseconds">Milliseconds</option>
+                                <option value="seconds">Seconds</option>
+                                <option value="minutes">Minutes</option>
+                              </select>
+                            </label>
+                            <label>
+                              Activation
+                              <select
+                                name="activationMode"
+                                defaultValue={automation.activationMode ?? "toggle"}
+                              >
+                                <option value="toggle">Toggle</option>
+                                <option value="holdToRun">Hold to run</option>
+                              </select>
+                            </label>
+                            <label>
+                              Max runtime (seconds)
+                              <input
+                                name="maxRuntimeSeconds"
+                                type="number"
+                                min={1}
+                                max={3600}
+                                defaultValue={automation.maxRuntimeSeconds ?? 3600}
+                                required
+                              />
+                            </label>
+                            <label>
+                              Start countdown (seconds)
+                              <input
+                                name="startCountdown"
+                                type="number"
+                                min={0}
+                                max={60}
+                                defaultValue={automation.startCountdown ?? 3}
+                                required
+                              />
+                            </label>
+                            <div className="automation-edit-actions">
+                              <button
+                                disabled={automationActionId === automation.id}
+                              >
+                                {automationActionId === automation.id
+                                  ? "Saving…"
+                                  : "Save automation"}
+                              </button>
+                              <button
+                                className="button-danger"
+                                type="button"
+                                disabled={automationActionId === automation.id}
+                                onClick={() => deleteAutomation(automation)}
+                              >
+                                Delete automation
+                              </button>
+                            </div>
+                          </form>
+                        </details>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
               <div className="activation-form">
                 <label>
                   Set access expiry

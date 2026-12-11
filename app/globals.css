@@ -26,7 +26,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -64,6 +65,22 @@ input {
 }
 
 input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.15);
+}
+
+select {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  outline: none;
+  background: #0c1321;
+  color: var(--text);
+}
+
+select:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.15);
 }
@@ -432,6 +449,164 @@ td:first-child strong,
   margin-top: 0;
 }
 
+.app-config-panel {
+  margin-bottom: 20px;
+}
+
+.app-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.app-config-grid > section {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(12, 19, 33, 0.55);
+}
+
+.app-config-grid h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.app-message-form {
+  display: grid;
+  gap: 12px;
+}
+
+.app-message-form textarea {
+  width: 100%;
+  min-height: 84px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  outline: none;
+  resize: vertical;
+  background: #0c1321;
+  color: var(--text);
+  font: inherit;
+}
+
+.app-message-form textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.15);
+}
+
+.checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.checkbox-label input {
+  width: 18px;
+  min-height: 18px;
+}
+
+.app-message-dates {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.app-message-dates input {
+  font-size: 0.8rem;
+}
+
+.account-data-section {
+  display: grid;
+  gap: 10px;
+  margin: 22px 0;
+  padding-top: 16px;
+  border-top: 1px solid rgba(38, 50, 72, 0.7);
+}
+
+.account-data-section h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.account-data-section > .muted,
+.account-data-section > .alert {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.account-data-list {
+  display: grid;
+  gap: 10px;
+}
+
+.account-data-card {
+  display: grid;
+  gap: 7px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(12, 19, 33, 0.75);
+  color: #dce4f4;
+  font-size: 0.78rem;
+}
+
+.account-data-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.account-data-heading span,
+.account-data-card > span {
+  color: var(--muted);
+}
+
+.automation-edit {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(38, 50, 72, 0.7);
+}
+
+.automation-edit summary {
+  color: #c7d2fe;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.automation-edit-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.automation-edit-form label {
+  font-size: 0.75rem;
+}
+
+.automation-edit-form input,
+.automation-edit-form select {
+  min-height: 38px;
+  padding: 7px 9px;
+  font-size: 0.8rem;
+}
+
+.automation-edit-actions {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 8px;
+}
+
+.automation-edit-actions button {
+  width: 100%;
+  min-height: 38px;
+  font-size: 0.8rem;
+}
+
 .delete-account {
   display: grid;
   gap: 12px;
@@ -541,8 +716,21 @@ td:first-child strong,
     flex-direction: column;
   }
 
+  .app-config-grid,
+  .app-message-dates {
+    grid-template-columns: 1fr;
+  }
+
   .panel-heading button {
     width: 100%;
+  }
+
+  .automation-edit-form {
+    grid-template-columns: 1fr;
+  }
+
+  .automation-edit-actions {
+    grid-column: auto;
   }
 
   .login-card {
