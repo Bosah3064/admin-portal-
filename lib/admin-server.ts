@@ -88,8 +88,29 @@ export async function requireAdmin(request: Request) {
       .map((value) => value.trim().toLowerCase())
       .filter(Boolean),
   );
-  if (!email || decodedToken.email_verified !== true || !allowedEmails.has(email)) {
-    throw new AdminApiError("This Firebase account is not an authorized admin.", 403);
+  if (allowedEmails.size === 0) {
+    throw new AdminApiError(
+      "Admin access is not configured for this deployment. Set ADMIN_EMAILS in Vercel and redeploy.",
+      500,
+    );
+  }
+  if (!email) {
+    throw new AdminApiError(
+      "The signed-in Firebase account does not have an email address.",
+      403,
+    );
+  }
+  if (decodedToken.email_verified !== true) {
+    throw new AdminApiError(
+      "The signed-in Firebase email is not verified. Verify it in Firebase Authentication and sign in again.",
+      403,
+    );
+  }
+  if (!allowedEmails.has(email)) {
+    throw new AdminApiError(
+      "The signed-in Firebase email is not in this deployment's ADMIN_EMAILS allowlist. Check the email shown in the portal against the Vercel value and deployment environment.",
+      403,
+    );
   }
 
   return {
