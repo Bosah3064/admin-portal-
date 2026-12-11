@@ -67,6 +67,13 @@ type AppConfigResponse = {
   priceChange: AppMessageConfig;
   announcement: AppMessageConfig;
 };
+type FreeAccessTeam = {
+  id: string;
+  name: string;
+  isActive: boolean;
+  members: { uid: string; email: string; displayName: string }[];
+};
+type DashboardSection = "accounts" | "messages" | "teams";
 
 const emptyMessageConfig: AppMessageConfig = {
   isActive: false,
@@ -103,6 +110,20 @@ function dateTimeLocalValue(value: string | null) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
     .toISOString()
     .slice(0, 16);
+}
+
+function messageStatus(config: AppMessageConfig) {
+  if (!config.isActive) return { label: "Inactive", status: "inactive" };
+  const now = Date.now();
+  const start = config.startAt ? new Date(config.startAt).getTime() : null;
+  const end = config.endAt ? new Date(config.endAt).getTime() : null;
+  if (start !== null && start > now) {
+    return { label: "Scheduled", status: "scheduled" };
+  }
+  if (end !== null && end <= now) {
+    return { label: "Ended", status: "inactive" };
+  }
+  return { label: "Live", status: "active" };
 }
 
 function AppMessageEditor({
@@ -206,6 +227,8 @@ function AppMessageEditor({
 }
 
 export function AdminDashboard() {
+  const [activeSection, setActiveSection] =
+    useState<DashboardSection>("accounts");
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [configurationError, setConfigurationError] = useState("");
   const [email, setEmail] = useState("");
@@ -220,6 +243,8 @@ export function AdminDashboard() {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState("");
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
   const [paymentHistory, setPaymentHistory] = useState<PaymentRecord[]>([]);
   const [paymentHistoryLoading, setPaymentHistoryLoading] = useState(false);
@@ -235,6 +260,11 @@ export function AdminDashboard() {
   const [appConfigLoading, setAppConfigLoading] = useState(false);
   const [appConfigSaving, setAppConfigSaving] = useState("");
   const [appConfigError, setAppConfigError] = useState("");
+  const [teams, setTeams] = useState<FreeAccessTeam[]>([]);
+  const [teamsLoading, setTeamsLoading] = useState(false);
+  const [teamsError, setTeamsError] = useState("");
+  const [teamActionId, setTeamActionId] = useState("");
+  const [teamSaving, setTeamSaving] = useState(false);
   const [expiresOn, setExpiresOn] = useState(defaultExpiryDate);
   const [deletionConfirmation, setDeletionConfirmation] = useState("");
   const [actionError, setActionError] = useState("");
@@ -303,6 +333,8 @@ export function AdminDashboard() {
     };
 
     const loadStats = async () => {
+      setStatsLoading(true);
+      setStatsError("");
       try {
         const token = await authUser.getIdToken();
         const response = await fetch("/api/admin/stats", {
@@ -313,10 +345,14 @@ export function AdminDashboard() {
         if (!cancelled) setStats(result);
       } catch (error) {
         if (!cancelled) {
-          setActionError(
-            error instanceof Error ? error.message : "Could not load totals.",
+          setStatsError(
+            error instanceof Error
+              ? error.message
+              : "Could not load account totals.",
           );
         }
+      } finally {
+        if (!cancelled) setStatsLoading(false);
       }
     };
 
@@ -453,6 +489,42 @@ export function AdminDashboard() {
       cancelled = true;
     };
   }, [authUser, reloadCounter]);
+
+  useEffect(() => {
+    if (!authUser?.emailVerified || activeSection !== "teams") return;
+
+    let cancelled = false;
+    const loadTeams = async () => {
+      setTeamsLoading(true);
+      setTeamsError("");
+      try {
+        const token = await authUser.getIdToken();
+        const response = await fetch("/api/admin/free-access-teams", {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        });
+        const result = await responseJson<{ teams: FreeAccessTeam[] }>(
+          response,
+        );
+        if (!cancelled) setTeams(result.teams);
+      } catch (error) {
+        if (!cancelled) {
+          setTeamsError(
+            error instanceof Error
+              ? error.message
+              : "Could not load free-access teams.",
+          );
+        }
+      } finally {
+        if (!cancelled) setTeamsLoading(false);
+      }
+    };
+
+    void loadTeams();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, authUser, reloadCounter]);
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -722,6 +794,111 @@ export function AdminDashboard() {
     }
   }
 
+  async function createFreeAccessTeam(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!authUser) return;
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    const name = String(formData.get("teamName") ?? "").trim();
+    setTeamSaving(true);
+    setTeamsError("");
+    setNotice("");
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch("/api/admin/free-access-teams", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name }),
+      });
+      const result = await responseJson<{
+        team: FreeAccessTeam;
+        message: string;
+      }>(response);
+      setTeams((previous) =>
+        [...previous, result.team].sort((a, b) => a.name.localeCompare(b.name)),
+      );
+      form.reset();
+      setNotice(result.message);
+    } catch (error) {
+      setTeamsError(
+        error instanceof Error ? error.message : "Could not create the team.",
+      );
+    } finally {
+      setTeamSaving(false);
+    }
+  }
+
+  async function updateFreeAccessTeam(
+    team: FreeAccessTeam,
+    action: "addMember" | "removeMember" | "setActive",
+    member?: string,
+    isActive?: boolean,
+  ): Promise<boolean> {
+    if (!authUser) return false;
+    const confirmation =
+      action === "addMember"
+        ? `Grant ${member} free Tapflow Pro access through ${team.name}?`
+        : action === "removeMember"
+          ? `Remove ${member} from ${team.name} and revoke team access?`
+          : `${isActive ? "Activate" : "Deactivate"} ${team.name}? This changes access for all team members.`;
+    if (!window.confirm(confirmation)) return false;
+
+    setTeamActionId(team.id);
+    setTeamsError("");
+    setNotice("");
+    try {
+      const token = await authUser.getIdToken();
+      const response = await fetch(
+        `/api/admin/free-access-teams/${encodeURIComponent(team.id)}`,
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ action, member, isActive }),
+        },
+      );
+      const result = await responseJson<{
+        team: FreeAccessTeam;
+        message: string;
+      }>(response);
+      setTeams((previous) =>
+        previous.map((item) =>
+          item.id === team.id ? result.team : item,
+        ),
+      );
+      setNotice(result.message);
+      return true;
+    } catch (error) {
+      setTeamsError(
+        error instanceof Error
+          ? error.message
+          : "Could not update the free-access team.",
+      );
+      return false;
+    } finally {
+      setTeamActionId("");
+    }
+  }
+
+  async function addFreeAccessTeamMember(
+    event: FormEvent<HTMLFormElement>,
+    team: FreeAccessTeam,
+  ) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    const member = String(formData.get("member") ?? "").trim();
+    if (!member) return;
+    if (await updateFreeAccessTeam(team, "addMember", member)) {
+      form.reset();
+    }
+  }
+
   async function deleteAccount() {
     if (!authUser || !selectedUser) return;
     if (deletionConfirmation !== selectedUser.uid) {
@@ -863,10 +1040,10 @@ export function AdminDashboard() {
 
       <section className="page-heading">
         <div>
-          <p className="eyebrow">ACCOUNT MANAGEMENT</p>
-          <h1>Users & subscriptions</h1>
+          <p className="eyebrow">TAPFLOW OPERATIONS</p>
+          <h1>Admin dashboard</h1>
           <p className="muted">
-            Search accounts, inspect entitlement dates, and manage Tapflow access.
+            Manage accounts, customer messages, and complimentary access from one place.
           </p>
         </div>
       </section>
@@ -896,62 +1073,59 @@ export function AdminDashboard() {
         </section>
       )}
 
-      <section className="stat-grid" aria-label="Account totals">
-        <article className="stat-card">
-          <span>Total accounts</span>
-          <strong>{stats?.totalUsers ?? "—"}</strong>
-        </article>
-        <article className="stat-card">
-          <span>Active subscriptions</span>
-          <strong>{stats?.activeSubscriptions ?? "—"}</strong>
-        </article>
-      </section>
+      <nav className="dashboard-tabs" role="tablist" aria-label="Admin sections">
+        {(
+          [
+            ["accounts", "Accounts"],
+            ["messages", "Messages"],
+            ["teams", "Free access teams"],
+          ] as const
+        ).map(([section, label]) => (
+          <button
+            aria-controls={`${section}-panel`}
+            aria-selected={activeSection === section}
+            className={activeSection === section ? "dashboard-tab selected" : "dashboard-tab"}
+            id={`${section}-tab`}
+            key={section}
+            onClick={() => setActiveSection(section)}
+            role="tab"
+            type="button"
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
 
-      <section className="panel app-config-panel">
-        <div className="panel-heading">
-          <div>
-            <h2>In-app messages</h2>
-            <p className="muted">
-              Manage the price-change banner and announcement shown in Tapflow.
-              These are in-app messages, not push notifications.
-            </p>
-          </div>
-        </div>
-        {appConfigError && <p className="alert error">{appConfigError}</p>}
-        {appConfigLoading ? (
-          <p className="muted">Loading message settings…</p>
-        ) : (
-          <div className="app-config-grid">
-            <section>
-              <h3>Price-change banner</h3>
-              <AppMessageEditor
-                title="price-change banner"
-                kind="priceChange"
-                config={priceChangeConfig}
-                saving={appConfigSaving === "priceChange"}
-                onChange={setPriceChangeConfig}
-                onSave={saveAppConfig}
-              />
-            </section>
-            <section>
-              <h3>Announcement notification</h3>
-              <AppMessageEditor
-                title="announcement"
-                kind="announcement"
-                config={announcementConfig}
-                saving={appConfigSaving === "announcement"}
-                onChange={setAnnouncementConfig}
-                onSave={saveAppConfig}
-              />
-            </section>
-          </div>
-        )}
-      </section>
+      {activeSection === "accounts" && (
+        <section id="accounts-panel" role="tabpanel" aria-labelledby="accounts-tab">
+          <section className="stat-grid" aria-label="Account totals">
+            <article className="stat-card">
+              <span>Total accounts</span>
+              <strong>{statsLoading ? "…" : stats?.totalUsers ?? "—"}</strong>
+            </article>
+            <article className="stat-card">
+              <span>Active subscriptions</span>
+              <strong>
+                {statsLoading ? "…" : stats?.activeSubscriptions ?? "—"}
+              </strong>
+            </article>
+          </section>
+          {statsError && (
+            <div className="alert error stats-error" role="alert">
+              <span>{statsError}</span>
+              <button
+                className="button-secondary"
+                onClick={() => setReloadCounter((value) => value + 1)}
+                type="button"
+              >
+                Retry totals
+              </button>
+            </div>
+          )}
+          {actionError && <p className="alert error">{actionError}</p>}
+          {notice && <p className="alert success">{notice}</p>}
 
-      {actionError && <p className="alert error">{actionError}</p>}
-      {notice && <p className="alert success">{notice}</p>}
-
-      <section className="workspace">
+          <section className="workspace">
         <div className="users-panel panel">
           <div className="panel-heading">
             <div>
@@ -1409,7 +1583,201 @@ export function AdminDashboard() {
             </div>
           )}
         </aside>
-      </section>
+          </section>
+        </section>
+      )}
+
+      {activeSection === "messages" && (
+        <section
+          className="panel app-config-panel"
+          id="messages-panel"
+          role="tabpanel"
+          aria-labelledby="messages-tab"
+        >
+          <div className="panel-heading">
+            <div>
+              <p className="eyebrow">CUSTOMER COMMUNICATIONS</p>
+              <h2>In-app messages</h2>
+              <p className="muted">
+                Write, schedule, preview, and manage the messages shown in Tapflow.
+                These are in-app messages, not push notifications.
+              </p>
+            </div>
+          </div>
+          {appConfigError && <p className="alert error">{appConfigError}</p>}
+          {notice && <p className="alert success">{notice}</p>}
+          {appConfigLoading ? (
+            <p className="muted">Loading message settings…</p>
+          ) : (
+            <div className="app-config-grid">
+              {(
+                [
+                  ["priceChange", "Price-change banner", priceChangeConfig],
+                  ["announcement", "Announcement", announcementConfig],
+                ] as const
+              ).map(([kind, title, config]) => {
+                const status = messageStatus(config);
+                return (
+                  <section className="message-card" key={kind}>
+                    <div className="message-card-heading">
+                      <h3>{title}</h3>
+                      <span className={`status-pill ${status.status}`}>
+                        {status.label}
+                      </span>
+                    </div>
+                    <article className="message-preview">
+                      <span className="eyebrow">APP PREVIEW</span>
+                      <strong>{config.title || "Your message title"}</strong>
+                      <p>
+                        {config.message || "Your message will appear here when saved."}
+                      </p>
+                      {kind === "priceChange" && config.buttonText && (
+                        <span className="preview-button">{config.buttonText}</span>
+                      )}
+                    </article>
+                    <AppMessageEditor
+                      title={kind === "priceChange" ? "price-change banner" : "announcement"}
+                      kind={kind}
+                      config={config}
+                      saving={appConfigSaving === kind}
+                      onChange={
+                        kind === "priceChange"
+                          ? setPriceChangeConfig
+                          : setAnnouncementConfig
+                      }
+                      onSave={saveAppConfig}
+                    />
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeSection === "teams" && (
+        <section
+          className="panel teams-panel"
+          id="teams-panel"
+          role="tabpanel"
+          aria-labelledby="teams-tab"
+        >
+          <div className="panel-heading">
+            <div>
+              <p className="eyebrow">COMPLIMENTARY ACCESS</p>
+              <h2>Free access teams</h2>
+              <p className="muted">
+                Create teams and grant or remove Tapflow Pro access by Firebase
+                account email or UID. Team changes apply while the app is online.
+              </p>
+            </div>
+          </div>
+          {teamsError && <p className="alert error">{teamsError}</p>}
+          {notice && <p className="alert success">{notice}</p>}
+          <form className="create-team-form" onSubmit={createFreeAccessTeam}>
+            <label>
+              New team name
+              <input
+                name="teamName"
+                maxLength={80}
+                placeholder="e.g. Community Partners"
+                required
+              />
+            </label>
+            <button disabled={teamSaving}>
+              {teamSaving ? "Creating…" : "Create team"}
+            </button>
+          </form>
+          {teamsLoading ? (
+            <p className="muted">Loading teams…</p>
+          ) : teams.length === 0 ? (
+            <p className="empty-panel">No free-access teams yet.</p>
+          ) : (
+            <div className="team-list">
+              {teams.map((team) => (
+                <article className="team-card" key={team.id}>
+                  <div className="team-card-heading">
+                    <div>
+                      <h3>{team.name}</h3>
+                      <span className="table-secondary">
+                        {team.members.length} member
+                        {team.members.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                    <div className="team-card-actions">
+                      <span
+                        className={`status-pill ${team.isActive ? "active" : "inactive"}`}
+                      >
+                        {team.isActive ? "Active" : "Inactive"}
+                      </span>
+                      <button
+                        className="button-secondary"
+                        disabled={teamActionId === team.id}
+                        onClick={() =>
+                          updateFreeAccessTeam(
+                            team,
+                            "setActive",
+                            undefined,
+                            !team.isActive,
+                          )
+                        }
+                        type="button"
+                      >
+                        {team.isActive ? "Deactivate team" : "Activate team"}
+                      </button>
+                    </div>
+                  </div>
+                  <form
+                    className="add-team-member-form"
+                    onSubmit={(event) => addFreeAccessTeamMember(event, team)}
+                  >
+                    <label>
+                      Add member by email or Firebase UID
+                      <input
+                        autoComplete="off"
+                        name="member"
+                        placeholder="member@example.com or Firebase UID"
+                        required
+                      />
+                    </label>
+                    <button disabled={teamActionId === team.id} type="submit">
+                      Add member
+                    </button>
+                  </form>
+                  {team.members.length > 0 && (
+                    <ul className="team-member-list">
+                      {team.members.map((member) => (
+                        <li key={member.uid}>
+                          <span className="team-member-identity">
+                            <strong>
+                              {member.displayName || member.email || "Firebase user"}
+                            </strong>
+                            <code>{member.email || member.uid}</code>
+                          </span>
+                          <button
+                            className="button-danger"
+                            disabled={teamActionId === team.id}
+                            onClick={() =>
+                              updateFreeAccessTeam(
+                                team,
+                                "removeMember",
+                                member.uid,
+                              )
+                            }
+                            type="button"
+                          >
+                            Remove
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </main>
   );
 }

@@ -63,6 +63,12 @@ use the service account and do not require client write permissions.
 - **In-app messages** lets admins edit the price-change banner and the current
   announcement shown on the app home screen, including active status and
   optional start/end times. These are not push notifications.
+- **Free access teams** lets admins create teams, activate or deactivate a
+  team, and grant or remove members by Firebase email address or UID. All
+  changes are recorded in the admin audit log.
+- The dashboard is organized into **Accounts**, **Messages**, and
+  **Free access teams** tabs. Message editors show a preview and whether the
+  message is live, scheduled, ended, or inactive.
 
 Portal administration writes are made by the server with Firebase Admin SDK
 privileges. The mobile app writes only its own validated automation settings
@@ -83,9 +89,10 @@ stored on a user's device.
   the owner and reads to the owner or authorized Firebase admins. Previously
   saved local automations are mirrored when the user next opens the app while
   signed in.
-- The dashboard stats query no longer needs the `subscription` composite index
-  for its grace-period count. Preserve other indexes already used by the
-  project when deploying `firestore.indexes.json`.
+- Dashboard subscription totals require the `subscription.expiryDate`
+  collection-group single-field index. Deploy the updated
+  `firestore.indexes.json` from the Tapflow app repository to the same Firebase
+  project. Preserve the existing composite indexes when deploying it.
 - Deploy the updated Firestore rules so deleted-account tombstones and the
   automation settings synchronization permissions are enforced for clients.
 - Price-change banners and in-app announcements are editable in the portal's

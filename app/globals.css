@@ -263,6 +263,36 @@ h2 {
   margin-bottom: 0;
 }
 
+.dashboard-tabs {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 20px;
+  padding: 6px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: rgba(17, 24, 39, 0.72);
+}
+
+.dashboard-tab {
+  flex: 0 0 auto;
+  min-height: 40px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.dashboard-tab:hover:not(:disabled) {
+  background: rgba(129, 140, 248, 0.08);
+  color: var(--text);
+}
+
+.dashboard-tab.selected {
+  border-color: rgba(129, 140, 248, 0.3);
+  background: rgba(99, 102, 241, 0.18);
+  color: #e0e7ff;
+}
+
 .stat-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -290,6 +320,18 @@ h2 {
 
 .stat-card strong {
   font-size: 1.8rem;
+}
+
+.stats-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: -4px 0 20px;
+}
+
+.stats-error button {
+  flex: 0 0 auto;
 }
 
 .workspace {
@@ -388,6 +430,11 @@ td:first-child strong,
   color: #bac5d8;
 }
 
+.status-pill.scheduled {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+}
+
 .empty-row {
   height: 90px;
   color: var(--muted);
@@ -469,6 +516,56 @@ td:first-child strong,
   background: rgba(12, 19, 33, 0.55);
 }
 
+.message-card {
+  min-width: 0;
+}
+
+.message-card-heading,
+.team-card-heading,
+.team-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.message-preview {
+  display: grid;
+  gap: 10px;
+  min-height: 156px;
+  padding: 16px;
+  border: 1px solid rgba(129, 140, 248, 0.28);
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(99, 102, 241, 0.17), transparent 55%),
+    #0c1321;
+}
+
+.message-preview .eyebrow {
+  margin: 0;
+}
+
+.message-preview strong {
+  font-size: 1.05rem;
+}
+
+.message-preview p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.preview-button {
+  justify-self: start;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: rgba(99, 102, 241, 0.2);
+  color: #e0e7ff;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
 .app-config-grid h3 {
   margin: 0;
   font-size: 0.95rem;
@@ -516,6 +613,111 @@ td:first-child strong,
 
 .app-message-dates input {
   font-size: 0.8rem;
+}
+
+.teams-panel {
+  display: grid;
+  gap: 18px;
+}
+
+.teams-panel .panel-heading,
+.teams-panel .panel-heading h2 {
+  margin-bottom: 0;
+}
+
+.create-team-form,
+.add-team-member-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.team-list {
+  display: grid;
+  gap: 14px;
+}
+
+.team-card {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: rgba(12, 19, 33, 0.55);
+}
+
+.team-card-heading h3 {
+  margin: 0 0 5px;
+  font-size: 1rem;
+}
+
+.team-card-heading .table-secondary {
+  max-width: none;
+}
+
+.team-card-actions {
+  flex-wrap: wrap;
+  justify-content: end;
+}
+
+.team-card-actions button,
+.add-team-member-form button {
+  min-height: 38px;
+  font-size: 0.8rem;
+}
+
+.team-member-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.team-member-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid rgba(38, 50, 72, 0.8);
+  border-radius: 9px;
+  background: rgba(17, 24, 39, 0.72);
+}
+
+.team-member-identity {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.team-member-identity strong {
+  overflow: hidden;
+  color: #dce5fb;
+  font-size: 0.82rem;
+  text-overflow: ellipsis;
+}
+
+.team-member-list code {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 0.73rem;
+}
+
+.team-member-list button {
+  min-height: 34px;
+  padding: 0 11px;
+  font-size: 0.76rem;
+}
+
+.empty-panel {
+  margin: 0;
+  padding: 28px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  color: var(--muted);
+  text-align: center;
 }
 
 .account-data-section {
@@ -719,6 +921,27 @@ td:first-child strong,
   .app-config-grid,
   .app-message-dates {
     grid-template-columns: 1fr;
+  }
+
+  .stats-error,
+  .team-card-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .stats-error button,
+  .create-team-form button,
+  .add-team-member-form button {
+    width: 100%;
+  }
+
+  .create-team-form,
+  .add-team-member-form {
+    grid-template-columns: 1fr;
+  }
+
+  .team-card-actions {
+    justify-content: start;
   }
 
   .panel-heading button {
