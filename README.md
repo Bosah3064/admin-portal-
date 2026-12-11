@@ -64,8 +64,9 @@ use the service account and do not require client write permissions.
   announcement shown on the app home screen, including active status and
   optional start/end times. These are not push notifications.
 - **Free access teams** lets admins create teams, activate or deactivate a
-  team, and grant or remove members by Firebase email address or UID. All
-  changes are recorded in the admin audit log.
+  team, search accounts by email prefix, select and approve users, or add and
+  remove members directly by Firebase email address or UID. All changes are
+  recorded in the admin audit log.
 - The dashboard is organized into **Accounts**, **Messages**, and
   **Free access teams** tabs. Message editors show a preview and whether the
   message is live, scheduled, ended, or inactive.

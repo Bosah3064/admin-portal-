@@ -667,6 +667,70 @@ td:first-child strong,
   font-size: 0.8rem;
 }
 
+.member-search {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(17, 24, 39, 0.48);
+}
+
+.member-search > p {
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+.member-search-results {
+  display: grid;
+  max-height: 240px;
+  gap: 8px;
+  overflow: auto;
+}
+
+.member-search-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid rgba(38, 50, 72, 0.8);
+  border-radius: 9px;
+  background: rgba(17, 24, 39, 0.72);
+  cursor: pointer;
+}
+
+.member-search-result input[type="radio"] {
+  width: 18px;
+  min-height: 18px;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+}
+
+.member-search-result > span {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.member-search-result strong {
+  overflow: hidden;
+  color: #dce5fb;
+  font-size: 0.82rem;
+  text-overflow: ellipsis;
+}
+
+.member-search-result small {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 0.73rem;
+}
+
+.member-search > button {
+  justify-self: start;
+  min-height: 38px;
+  font-size: 0.8rem;
+}
+
 .team-member-list {
   display: grid;
   gap: 8px;
@@ -931,7 +995,8 @@ td:first-child strong,
 
   .stats-error button,
   .create-team-form button,
-  .add-team-member-form button {
+  .add-team-member-form button,
+  .member-search > button {
     width: 100%;
   }
 

@@ -126,6 +126,146 @@ function messageStatus(config: AppMessageConfig) {
   return { label: "Live", status: "active" };
 }
 
+function FreeAccessMemberSearch({
+  authUser,
+  team,
+  busy,
+  onApprove,
+}: {
+  authUser: User;
+  team: FreeAccessTeam;
+  busy: boolean;
+  onApprove: (team: FreeAccessTeam, uid: string) => Promise<boolean>;
+}) {
+  const [searchText, setSearchText] = useState("");
+  const [results, setResults] = useState<AdminUser[]>([]);
+  const [selectedUid, setSelectedUid] = useState("");
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [approveLoading, setApproveLoading] = useState(false);
+  const [searchError, setSearchError] = useState("");
+  const searchTerm = searchText.trim().toLowerCase();
+
+  useEffect(() => {
+    let cancelled = false;
+    if (searchTerm.length < 2) {
+      setResults([]);
+      setSelectedUid("");
+      setSearchError("");
+      setSearchLoading(false);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const searchUsers = async () => {
+        setSearchLoading(true);
+        setSearchError("");
+        try {
+          const token = await authUser.getIdToken();
+          const params = new URLSearchParams({ q: searchTerm, status: "all" });
+          const response = await fetch(`/api/admin/users?${params}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+          });
+          const result = await responseJson<UserResponse>(response);
+          if (!cancelled) {
+            setResults(result.users);
+            setSelectedUid("");
+          }
+        } catch (error) {
+          if (!cancelled) {
+            setResults([]);
+            setSearchError(
+              error instanceof Error
+                ? error.message
+                : "Could not search accounts.",
+            );
+          }
+        } finally {
+          if (!cancelled) setSearchLoading(false);
+        }
+      };
+
+      void searchUsers();
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [authUser, searchTerm]);
+
+  const availableResults = results.filter(
+    (user) => !team.members.some((member) => member.uid === user.uid),
+  );
+  const selectedUser = availableResults.find(
+    (user) => user.uid === selectedUid,
+  );
+
+  async function approveSelected() {
+    if (!selectedUser) return;
+    setApproveLoading(true);
+    try {
+      if (await onApprove(team, selectedUser.uid)) {
+        setSearchText("");
+        setResults([]);
+        setSelectedUid("");
+      }
+    } finally {
+      setApproveLoading(false);
+    }
+  }
+
+  return (
+    <div className="member-search">
+      <label>
+        Search accounts to approve
+        <input
+          autoComplete="off"
+          placeholder="Type the beginning of an account email"
+          value={searchText}
+          onChange={(event) => setSearchText(event.target.value)}
+        />
+      </label>
+      {searchText.trim().length > 0 && searchText.trim().length < 2 && (
+        <p className="muted">Enter at least 2 characters to search.</p>
+      )}
+      {searchLoading && <p className="muted">Searching accounts…</p>}
+      {searchError && <p className="alert error">{searchError}</p>}
+      {!searchLoading &&
+        !searchError &&
+        searchTerm.length >= 2 &&
+        (availableResults.length > 0 ? (
+          <div className="member-search-results">
+            {availableResults.map((user) => (
+              <label className="member-search-result" key={user.uid}>
+                <input
+                  checked={selectedUid === user.uid}
+                  name={`member-${team.id}`}
+                  onChange={() => setSelectedUid(user.uid)}
+                  type="radio"
+                  value={user.uid}
+                />
+                <span>
+                  <strong>{user.displayName || user.email || "Tapflow user"}</strong>
+                  <small>{user.email || user.uid}</small>
+                </span>
+              </label>
+            ))}
+          </div>
+        ) : (
+          <p className="muted">No new accounts found for that email prefix.</p>
+        ))}
+      <button
+        disabled={!selectedUser || busy || approveLoading}
+        onClick={() => void approveSelected()}
+        type="button"
+      >
+        {approveLoading || busy ? "Approving…" : "Approve selected"}
+      </button>
+    </div>
+  );
+}
+
 function AppMessageEditor({
   title,
   kind,
@@ -840,7 +980,7 @@ export function AdminDashboard() {
     if (!authUser) return false;
     const confirmation =
       action === "addMember"
-        ? `Grant ${member} free Tapflow Pro access through ${team.name}?`
+        ? `Approve ${member} for free Tapflow Pro access through ${team.name}?`
         : action === "removeMember"
           ? `Remove ${member} from ${team.name} and revoke team access?`
           : `${isActive ? "Activate" : "Deactivate"} ${team.name}? This changes access for all team members.`;
@@ -1727,12 +1867,20 @@ export function AdminDashboard() {
                       </button>
                     </div>
                   </div>
+                  <FreeAccessMemberSearch
+                    authUser={authUser}
+                    busy={teamActionId === team.id}
+                    onApprove={(selectedTeam, uid) =>
+                      updateFreeAccessTeam(selectedTeam, "addMember", uid)
+                    }
+                    team={team}
+                  />
                   <form
                     className="add-team-member-form"
                     onSubmit={(event) => addFreeAccessTeamMember(event, team)}
                   >
                     <label>
-                      Add member by email or Firebase UID
+                      Or add directly by email or Firebase UID
                       <input
                         autoComplete="off"
                         name="member"
