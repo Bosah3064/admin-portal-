@@ -6,18 +6,58 @@ import {
   sendEmailVerification,
   signInWithEmailAndPassword,
   signOut,
+  type Auth,
   type User,
 } from "firebase/auth";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { getClientAuth } from "@/lib/firebase-client";
+import { getEphemeralClientAuth } from "@/lib/firebase-client";
+
+const INACTIVITY_TIMEOUT_MS = 3 * 60 * 1000;
+const INACTIVITY_WARNING_SECONDS = 30;
+const ACTIVITY_EVENTS: Array<keyof WindowEventMap> = [
+  "pointerdown",
+  "mousedown",
+  "mousemove",
+  "keydown",
+  "scroll",
+  "touchstart",
+  "click",
+  "focus",
+];
+
+type UserTeamSummary = {
+  id: string;
+  name: string;
+  isActive: boolean;
+};
+
+type AccessType =
+  | "paid"
+  | "manual"
+  | "team"
+  | "paid+team"
+  | "manual+team"
+  | "free";
 
 type AdminUser = {
   uid: string;
   email: string;
   displayName: string;
+  registeredAt: string | null;
+  lastSignInAt: string | null;
   lastActiveAt: string | null;
+  emailVerified: boolean;
+  disabled: boolean;
+  authExists: boolean;
+  providers: string[];
   isActive: boolean;
+  hasSubscriptionAccess: boolean;
+  isManualGrant: boolean;
+  hasTeamAccess: boolean;
+  hasDuplicateAccess: boolean;
+  accessType: AccessType;
+  teams: UserTeamSummary[];
   subscription: {
     planTitle: string;
     planId: string;
@@ -27,7 +67,14 @@ type AdminUser = {
 };
 
 type UserResponse = { users: AdminUser[]; nextCursor: string | null };
-type Stats = { totalUsers: number; activeSubscriptions: number };
+type StatusFilter = "all" | "active" | "team" | "free";
+type Stats = {
+  totalUsers: number;
+  activeSubscriptions: number;
+  teamAccessUsers: number;
+  overlapUsers: number;
+  totalWithAccess: number;
+};
 type PaymentRecord = {
   id: string;
   plan: string;
@@ -67,13 +114,31 @@ type AppConfigResponse = {
   priceChange: AppMessageConfig;
   announcement: AppMessageConfig;
 };
+type FreeAccessTeamMember = {
+  uid: string;
+  email: string;
+  displayName: string;
+  registeredAt: string | null;
+  lastSignInAt: string | null;
+  lastActiveAt: string | null;
+  emailVerified: boolean;
+  authExists: boolean;
+  providers: string[];
+  hasSubscriptionAccess: boolean;
+  isManualGrant: boolean;
+  subscriptionPlanTitle: string | null;
+  otherTeams: UserTeamSummary[];
+};
 type FreeAccessTeam = {
   id: string;
   name: string;
   isActive: boolean;
-  members: { uid: string; email: string; displayName: string }[];
+  createdAt: string | null;
+  updatedAt: string | null;
+  members: FreeAccessTeamMember[];
 };
 type DashboardSection = "accounts" | "messages" | "teams";
+type InspectorTab = "overview" | "payments" | "automations";
 
 const emptyMessageConfig: AppMessageConfig = {
   isActive: false,
@@ -94,13 +159,124 @@ async function responseJson<T>(response: Response): Promise<T> {
 function formatDate(value: string | null) {
   if (!value) return "—";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+  return Number.isNaN(date.getTime())
+    ? "—"
+    : date.toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+}
+
+function formatRelativeTime(value: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffMs = Date.now() - date.getTime();
+  const absSeconds = Math.round(Math.abs(diffMs) / 1000);
+  if (absSeconds < 60) return diffMs >= 0 ? "Just now" : "Soon";
+  const minutes = Math.round(absSeconds / 60);
+  if (minutes < 60) return diffMs >= 0 ? `${minutes}m ago` : `in ${minutes}m`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return diffMs >= 0 ? `${hours}h ago` : `in ${hours}h`;
+  const days = Math.round(hours / 24);
+  if (days < 30) return diffMs >= 0 ? `${days}d ago` : `in ${days}d`;
+  const months = Math.round(days / 30);
+  if (months < 12) return diffMs >= 0 ? `${months}mo ago` : `in ${months}mo`;
+  const years = Math.round(days / 365);
+  return diffMs >= 0 ? `${years}y ago` : `in ${years}y`;
+}
+
+function formatCountdown(seconds: number) {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+function shortUid(uid: string) {
+  if (uid.length <= 14) return uid;
+  return `${uid.slice(0, 6)}…${uid.slice(-4)}`;
+}
+
+function userPrimaryLabel(displayName: string, email: string, uid: string) {
+  const name = displayName.trim();
+  const mail = email.trim();
+  return name || mail || uid;
+}
+
+function userSecondaryLabel(displayName: string, email: string, uid: string) {
+  const name = displayName.trim();
+  const mail = email.trim();
+  if (name && mail) return mail;
+  return `UID ${shortUid(uid)}`;
+}
+
+function formatProvider(providerId: string) {
+  switch (providerId) {
+    case "google.com":
+      return "Google";
+    case "password":
+      return "Email / Password";
+    case "apple.com":
+      return "Apple";
+    case "phone":
+      return "Phone";
+    case "anonymous":
+      return "Anonymous";
+    default:
+      return providerId;
+  }
+}
+
+function accessBadgeInfo(accessType: AccessType) {
+  switch (accessType) {
+    case "paid":
+      return {
+        label: "VIP Active",
+        className: "active",
+        detail: "Paid subscription",
+      };
+    case "manual":
+      return {
+        label: "Manual VIP",
+        className: "manual",
+        detail: "Manual admin grant",
+      };
+    case "team":
+      return {
+        label: "Team Free",
+        className: "team",
+        detail: "Complimentary team access",
+      };
+    case "paid+team":
+      return {
+        label: "VIP + Team",
+        className: "overlap",
+        detail: "Overlapping paid subscription and free-access team",
+      };
+    case "manual+team":
+      return {
+        label: "Manual + Team",
+        className: "overlap",
+        detail: "Overlapping manual VIP grant and free-access team",
+      };
+    default:
+      return {
+        label: "Free",
+        className: "inactive",
+        detail: "No active access",
+      };
+  }
+}
+
+function dateDaysFromNow(days: number) {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return date.toISOString().slice(0, 10);
 }
 
 function defaultExpiryDate() {
-  const date = new Date();
-  date.setDate(date.getDate() + 30);
-  return date.toISOString().slice(0, 10);
+  return dateDaysFromNow(30);
 }
 
 function dateTimeLocalValue(value: string | null) {
@@ -110,6 +286,16 @@ function dateTimeLocalValue(value: string | null) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
     .toISOString()
     .slice(0, 16);
+}
+
+function initialsFor(label: string) {
+  const clean = label.trim();
+  if (!clean) return "TF";
+  const parts = clean.split(/[\s@._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
 }
 
 function messageStatus(config: AppMessageConfig) {
@@ -126,30 +312,89 @@ function messageStatus(config: AppMessageConfig) {
   return { label: "Live", status: "active" };
 }
 
-function FreeAccessMemberSearch({
-  authUser,
+function SectionIcon({ section }: { section: DashboardSection }) {
+  if (section === "accounts") {
+    return (
+      <svg
+        aria-hidden="true"
+        fill="none"
+        height="18"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+        viewBox="0 0 24 24"
+        width="18"
+      >
+        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+        <circle cx="9" cy="7" r="4" />
+        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+      </svg>
+    );
+  }
+  if (section === "messages") {
+    return (
+      <svg
+        aria-hidden="true"
+        fill="none"
+        height="18"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+        viewBox="0 0 24 24"
+        width="18"
+      >
+        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      aria-hidden="true"
+      fill="none"
+      height="18"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="1.8"
+      viewBox="0 0 24 24"
+      width="18"
+    >
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      <path d="m9 12 2 2 4-4" />
+    </svg>
+  );
+}
+
+function TeamMemberAdder({
+  getToken,
   team,
   busy,
-  onApprove,
+  onAdd,
 }: {
-  authUser: User;
+  getToken: () => Promise<string>;
   team: FreeAccessTeam;
   busy: boolean;
-  onApprove: (team: FreeAccessTeam, uid: string) => Promise<boolean>;
+  onAdd: (
+    team: FreeAccessTeam,
+    member: string,
+    label?: string,
+  ) => Promise<boolean>;
 }) {
-  const [searchText, setSearchText] = useState("");
+  const [input, setInput] = useState("");
   const [results, setResults] = useState<AdminUser[]>([]);
-  const [selectedUid, setSelectedUid] = useState("");
   const [searchLoading, setSearchLoading] = useState(false);
-  const [approveLoading, setApproveLoading] = useState(false);
+  const [addLoading, setAddLoading] = useState(false);
   const [searchError, setSearchError] = useState("");
-  const searchTerm = searchText.trim().toLowerCase();
+  const term = input.trim();
+  const normalizedTerm = term.toLowerCase();
 
   useEffect(() => {
     let cancelled = false;
-    if (searchTerm.length < 2) {
+    if (normalizedTerm.length < 2 || /\s/.test(normalizedTerm)) {
       setResults([]);
-      setSelectedUid("");
       setSearchError("");
       setSearchLoading(false);
       return;
@@ -160,8 +405,11 @@ function FreeAccessMemberSearch({
         setSearchLoading(true);
         setSearchError("");
         try {
-          const token = await authUser.getIdToken();
-          const params = new URLSearchParams({ q: searchTerm, status: "all" });
+          const token = await getToken();
+          const params = new URLSearchParams({
+            q: normalizedTerm,
+            status: "all",
+          });
           const response = await fetch(`/api/admin/users?${params}`, {
             headers: { Authorization: `Bearer ${token}` },
             cache: "no-store",
@@ -169,7 +417,6 @@ function FreeAccessMemberSearch({
           const result = await responseJson<UserResponse>(response);
           if (!cancelled) {
             setResults(result.users);
-            setSelectedUid("");
           }
         } catch (error) {
           if (!cancelled) {
@@ -192,76 +439,135 @@ function FreeAccessMemberSearch({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [authUser, searchTerm]);
+  }, [getToken, normalizedTerm]);
 
-  const availableResults = results.filter(
-    (user) => !team.members.some((member) => member.uid === user.uid),
-  );
-  const selectedUser = availableResults.find(
-    (user) => user.uid === selectedUid,
-  );
-
-  async function approveSelected() {
-    if (!selectedUser) return;
-    setApproveLoading(true);
+  async function submitMember(member: string, label?: string) {
+    setAddLoading(true);
     try {
-      if (await onApprove(team, selectedUser.uid)) {
-        setSearchText("");
+      if (await onAdd(team, member, label)) {
+        setInput("");
         setResults([]);
-        setSelectedUid("");
       }
     } finally {
-      setApproveLoading(false);
+      setAddLoading(false);
     }
   }
 
+  async function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!term) return;
+    await submitMember(term);
+  }
+
+  const memberUidSet = new Set(team.members.map((member) => member.uid));
+
   return (
     <div className="member-search">
-      <label>
-        Search accounts to approve
-        <input
-          autoComplete="off"
-          placeholder="Type the beginning of an account email"
-          value={searchText}
-          onChange={(event) => setSearchText(event.target.value)}
-        />
-      </label>
-      {searchText.trim().length > 0 && searchText.trim().length < 2 && (
-        <p className="muted">Enter at least 2 characters to search.</p>
+      <form className="unified-member-form" onSubmit={handleFormSubmit}>
+        <label>
+          Add member (search email or paste exact email / Firebase UID)
+          <input
+            autoComplete="off"
+            placeholder="Start typing an email, or paste full email / UID"
+            value={input}
+            onChange={(event) => setInput(event.target.value)}
+          />
+        </label>
+        <button
+          className="button-sm"
+          disabled={!term || busy || addLoading}
+          type="submit"
+        >
+          {addLoading || busy ? "Adding…" : "Add to team"}
+        </button>
+      </form>
+      {term.length === 1 && (
+        <p className="muted" style={{ margin: 0, fontSize: "0.77rem" }}>
+          Type at least 2 characters to search matching accounts.
+        </p>
       )}
-      {searchLoading && <p className="muted">Searching accounts…</p>}
-      {searchError && <p className="alert error">{searchError}</p>}
+      {searchLoading && (
+        <p className="muted" style={{ margin: 0, fontSize: "0.77rem" }}>
+          Searching accounts…
+        </p>
+      )}
+      {searchError && (
+        <p className="alert error" style={{ margin: 0 }}>
+          {searchError}
+        </p>
+      )}
       {!searchLoading &&
         !searchError &&
-        searchTerm.length >= 2 &&
-        (availableResults.length > 0 ? (
+        normalizedTerm.length >= 2 &&
+        results.length > 0 && (
           <div className="member-search-results">
-            {availableResults.map((user) => (
-              <label className="member-search-result" key={user.uid}>
-                <input
-                  checked={selectedUid === user.uid}
-                  name={`member-${team.id}`}
-                  onChange={() => setSelectedUid(user.uid)}
-                  type="radio"
-                  value={user.uid}
-                />
-                <span>
-                  <strong>{user.displayName || user.email || "Tapflow user"}</strong>
-                  <small>{user.email || user.uid}</small>
-                </span>
-              </label>
-            ))}
+            {results.map((user) => {
+              const alreadyInTeam = memberUidSet.has(user.uid);
+              const badge = accessBadgeInfo(user.accessType);
+              const primary = userPrimaryLabel(
+                user.displayName,
+                user.email,
+                user.uid,
+              );
+              const secondary = userSecondaryLabel(
+                user.displayName,
+                user.email,
+                user.uid,
+              );
+              const otherTeams = user.teams.filter((t) => t.id !== team.id);
+
+              return (
+                <div className="member-search-result" key={user.uid}>
+                  <span className="avatar-circle small">
+                    {initialsFor(primary)}
+                  </span>
+                  <div className="member-search-meta">
+                    <div className="member-search-title-row">
+                      <strong>{primary}</strong>
+                      <span className={`status-pill compact ${badge.className}`}>
+                        {badge.label}
+                      </span>
+                    </div>
+                    <small>{secondary}</small>
+                    <small>
+                      Registered: {formatDate(user.registeredAt)}
+                      {user.registeredAt
+                        ? ` (${formatRelativeTime(user.registeredAt)})`
+                        : ""}
+                    </small>
+                    {otherTeams.length > 0 && (
+                      <small className="text-amber">
+                        Also in: {otherTeams.map((t) => t.name).join(", ")}
+                      </small>
+                    )}
+                    {user.hasSubscriptionAccess && (
+                      <small className="text-amber">
+                        Already has {user.isManualGrant ? "manual VIP" : "paid VIP"}
+                      </small>
+                    )}
+                  </div>
+                  <button
+                    className="button-secondary button-sm"
+                    disabled={alreadyInTeam || busy || addLoading}
+                    onClick={() => void submitMember(user.uid, user.email || primary)}
+                    type="button"
+                  >
+                    {alreadyInTeam ? "In team" : "Add"}
+                  </button>
+                </div>
+              );
+            })}
           </div>
-        ) : (
-          <p className="muted">No new accounts found for that email prefix.</p>
-        ))}
-      <button
-        disabled={!selectedUser || busy || approveLoading}
-        onClick={() => void approveSelected()}
-        type="button"
-      >
-        {approveLoading || busy ? "Approving…" : "Approve selected"}
-      </button>
+        )}
+      {!searchLoading &&
+        !searchError &&
+        normalizedTerm.length >= 2 &&
+        results.length === 0 && (
+          <p className="muted" style={{ margin: 0, fontSize: "0.77rem" }}>
+            No email-prefix match found. You can still click &ldquo;Add to team&rdquo;
+            to look up an exact email address or Firebase UID directly.
+          </p>
+        )}
     </div>
   );
 }
@@ -297,7 +603,8 @@ function AppMessageEditor({
         onSave(kind, config);
       }}
     >
-      <label className="checkbox-label">
+      <label className="switch-row">
+        <span>Active in mobile app</span>
         <input
           checked={config.isActive}
           onChange={(event) =>
@@ -305,12 +612,12 @@ function AppMessageEditor({
           }
           type="checkbox"
         />
-        Active
       </label>
       <label>
         Title
         <input
           maxLength={100}
+          placeholder="e.g. Weekend VIP Launch Offer"
           required={config.isActive}
           value={config.title}
           onChange={(event) =>
@@ -322,6 +629,7 @@ function AppMessageEditor({
         Message
         <textarea
           maxLength={1000}
+          placeholder="Write the message users will see inside Tapflow…"
           rows={3}
           value={config.message}
           onChange={(event) =>
@@ -334,6 +642,7 @@ function AppMessageEditor({
           Button text
           <input
             maxLength={50}
+            placeholder="Subscribe in advance"
             value={config.buttonText ?? ""}
             onChange={(event) =>
               onChange({ ...config, buttonText: event.target.value })
@@ -369,16 +678,22 @@ function AppMessageEditor({
 export function AdminDashboard() {
   const [activeSection, setActiveSection] =
     useState<DashboardSection>("accounts");
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
+  const [copiedUid, setCopiedUid] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [configurationError, setConfigurationError] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const [remainingSeconds, setRemainingSeconds] = useState(
+    Math.floor(INACTIVITY_TIMEOUT_MS / 1000),
+  );
   const [busy, setBusy] = useState(false);
   const [queryInput, setQueryInput] = useState("");
   const [query, setQuery] = useState("");
-  const [activeOnly, setActiveOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -386,6 +701,7 @@ export function AdminDashboard() {
   const [statsLoading, setStatsLoading] = useState(false);
   const [statsError, setStatsError] = useState("");
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
+  const [inspectorTeamId, setInspectorTeamId] = useState("");
   const [paymentHistory, setPaymentHistory] = useState<PaymentRecord[]>([]);
   const [paymentHistoryLoading, setPaymentHistoryLoading] = useState(false);
   const [paymentHistoryError, setPaymentHistoryError] = useState("");
@@ -412,16 +728,160 @@ export function AdminDashboard() {
   const [verificationMessage, setVerificationMessage] = useState("");
   const [reloadCounter, setReloadCounter] = useState(0);
 
-  useEffect(() => {
-    try {
-      const auth = getClientAuth();
-      return onIdTokenChanged(auth, setAuthUser);
-    } catch (error) {
-      setConfigurationError(
-        error instanceof Error ? error.message : "Firebase is not configured.",
-      );
-    }
+  const authRef = useRef<Auth | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const signingOutRef = useRef(false);
+
+  const clearSensitiveState = useCallback(() => {
+    setUsers([]);
+    setNextCursor(null);
+    setCursor(null);
+    setStats(null);
+    setStatsError("");
+    setSelectedUser(null);
+    setInspectorTeamId("");
+    setPaymentHistory([]);
+    setPaymentHistoryError("");
+    setAutomations([]);
+    setAutomationsError("");
+    setTeams([]);
+    setTeamsError("");
+    setPriceChangeConfig(emptyMessageConfig);
+    setAnnouncementConfig(emptyMessageConfig);
+    setAppConfigError("");
+    setDeletionConfirmation("");
+    setActionError("");
+    setNotice("");
+    setVerificationMessage("");
+    setQueryInput("");
+    setQuery("");
+    setPassword("");
+    setShowPassword(false);
   }, []);
+
+  const expireAndSignOut = useCallback(
+    async (reason?: string) => {
+      if (signingOutRef.current) return;
+      signingOutRef.current = true;
+      try {
+        const auth = authRef.current ?? (await getEphemeralClientAuth());
+        await signOut(auth);
+      } catch {
+        // Always clear client state even if signOut fails offline.
+      } finally {
+        clearSensitiveState();
+        setAuthUser(null);
+        setRemainingSeconds(Math.floor(INACTIVITY_TIMEOUT_MS / 1000));
+        if (reason) setLoginError(reason);
+        signingOutRef.current = false;
+      }
+    },
+    [clearSensitiveState],
+  );
+
+  // Enforce fresh login on every visit/reload by switching Firebase Auth to
+  // in-memory persistence and clearing any previously persisted session.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+
+    const initAuth = async () => {
+      try {
+        const auth = await getEphemeralClientAuth();
+        authRef.current = auth;
+        await signOut(auth);
+        if (cancelled) return;
+        unsubscribe = onIdTokenChanged(auth, (user) => {
+          if (user) {
+            lastActivityRef.current = Date.now();
+            setRemainingSeconds(Math.floor(INACTIVITY_TIMEOUT_MS / 1000));
+          }
+          setAuthUser(user);
+        });
+      } catch (error) {
+        if (!cancelled) {
+          setConfigurationError(
+            error instanceof Error
+              ? error.message
+              : "Firebase is not configured.",
+          );
+        }
+      } finally {
+        if (!cancelled) setAuthReady(true);
+      }
+    };
+
+    void initAuth();
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
+  // Track user activity and automatically sign out after 3 minutes of inactivity.
+  useEffect(() => {
+    if (!authUser) return;
+    lastActivityRef.current = Date.now();
+    setRemainingSeconds(Math.floor(INACTIVITY_TIMEOUT_MS / 1000));
+
+    const checkExpiry = () => {
+      const elapsed = Date.now() - lastActivityRef.current;
+      if (elapsed >= INACTIVITY_TIMEOUT_MS) {
+        void expireAndSignOut(
+          "Your session expired after 3 minutes of inactivity. Please sign in again.",
+        );
+        return true;
+      }
+      return false;
+    };
+
+    const handleActivity = () => {
+      if (checkExpiry()) return;
+      lastActivityRef.current = Date.now();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        checkExpiry();
+      }
+    };
+
+    for (const eventName of ACTIVITY_EVENTS) {
+      window.addEventListener(eventName, handleActivity, { passive: true });
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    const interval = window.setInterval(() => {
+      if (checkExpiry()) return;
+      const left = Math.ceil(
+        (INACTIVITY_TIMEOUT_MS - (Date.now() - lastActivityRef.current)) / 1000,
+      );
+      setRemainingSeconds(Math.max(0, left));
+    }, 1000);
+
+    return () => {
+      for (const eventName of ACTIVITY_EVENTS) {
+        window.removeEventListener(eventName, handleActivity);
+      }
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.clearInterval(interval);
+    };
+  }, [authUser, expireAndSignOut]);
+
+  const getActiveIdToken = useCallback(async () => {
+    const user = authRef.current?.currentUser ?? authUser;
+    if (!user) {
+      throw new Error("Sign in is required.");
+    }
+    if (Date.now() - lastActivityRef.current >= INACTIVITY_TIMEOUT_MS) {
+      await expireAndSignOut(
+        "Your session expired after 3 minutes of inactivity. Please sign in again.",
+      );
+      throw new Error("Session expired after 3 minutes of inactivity.");
+    }
+    lastActivityRef.current = Date.now();
+    return user.getIdToken();
+  }, [authUser, expireAndSignOut]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -430,6 +890,12 @@ export function AdminDashboard() {
     }, 250);
     return () => window.clearTimeout(timer);
   }, [queryInput]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     if (!authUser || !authUser.emailVerified) {
@@ -444,10 +910,10 @@ export function AdminDashboard() {
       setBusy(true);
       setActionError("");
       try {
-        const token = await authUser.getIdToken();
+        const token = await getActiveIdToken();
         const params = new URLSearchParams({
           q: query,
-          status: activeOnly ? "active" : "all",
+          status: statusFilter,
         });
         if (cursor) params.set("cursor", cursor);
         const response = await fetch(`/api/admin/users?${params}`, {
@@ -460,6 +926,13 @@ export function AdminDashboard() {
             cursor ? [...previous, ...result.users] : result.users,
           );
           setNextCursor(result.nextCursor);
+          setSelectedUser((previous) => {
+            if (!previous) return null;
+            const refreshed = result.users.find(
+              (item) => item.uid === previous.uid,
+            );
+            return refreshed ?? previous;
+          });
         }
       } catch (error) {
         if (!cancelled) {
@@ -476,7 +949,7 @@ export function AdminDashboard() {
       setStatsLoading(true);
       setStatsError("");
       try {
-        const token = await authUser.getIdToken();
+        const token = await getActiveIdToken();
         const response = await fetch("/api/admin/stats", {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
@@ -501,7 +974,9 @@ export function AdminDashboard() {
     return () => {
       cancelled = true;
     };
-  }, [activeOnly, authUser, cursor, query, reloadCounter]);
+  }, [authUser, cursor, getActiveIdToken, query, reloadCounter, statusFilter]);
+
+  const selectedUid = selectedUser?.uid ?? null;
 
   useEffect(() => {
     setExpiresOn(
@@ -509,23 +984,27 @@ export function AdminDashboard() {
         defaultExpiryDate(),
     );
     setDeletionConfirmation("");
+    setInspectorTab("overview");
+    setInspectorTeamId("");
+    setCopiedUid(false);
     setPaymentHistory([]);
     setPaymentHistoryError("");
     setAutomations([]);
     setAutomationsError("");
-  }, [selectedUser]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedUid]);
 
   useEffect(() => {
-    if (!authUser?.emailVerified || !selectedUser) return;
+    if (!authUser?.emailVerified || !selectedUid) return;
 
     let cancelled = false;
     const loadPaymentHistory = async () => {
       setPaymentHistoryLoading(true);
       setPaymentHistoryError("");
       try {
-        const token = await authUser.getIdToken();
+        const token = await getActiveIdToken();
         const response = await fetch(
-          `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/payment-history`,
+          `/api/admin/users/${encodeURIComponent(selectedUid)}/payment-history`,
           {
             headers: { Authorization: `Bearer ${token}` },
             cache: "no-store",
@@ -548,23 +1027,13 @@ export function AdminDashboard() {
       }
     };
 
-    void loadPaymentHistory();
-    return () => {
-      cancelled = true;
-    };
-  }, [authUser, selectedUser]);
-
-  useEffect(() => {
-    if (!authUser?.emailVerified || !selectedUser) return;
-
-    let cancelled = false;
     const loadAutomations = async () => {
       setAutomationsLoading(true);
       setAutomationsError("");
       try {
-        const token = await authUser.getIdToken();
+        const token = await getActiveIdToken();
         const response = await fetch(
-          `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/automations`,
+          `/api/admin/users/${encodeURIComponent(selectedUid)}/automations`,
           {
             headers: { Authorization: `Bearer ${token}` },
             cache: "no-store",
@@ -587,11 +1056,12 @@ export function AdminDashboard() {
       }
     };
 
+    void loadPaymentHistory();
     void loadAutomations();
     return () => {
       cancelled = true;
     };
-  }, [authUser, selectedUser]);
+  }, [authUser, getActiveIdToken, selectedUid]);
 
   useEffect(() => {
     if (!authUser?.emailVerified) return;
@@ -601,7 +1071,7 @@ export function AdminDashboard() {
       setAppConfigLoading(true);
       setAppConfigError("");
       try {
-        const token = await authUser.getIdToken();
+        const token = await getActiveIdToken();
         const response = await fetch("/api/admin/app-config", {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
@@ -624,21 +1094,11 @@ export function AdminDashboard() {
       }
     };
 
-    void loadAppConfig();
-    return () => {
-      cancelled = true;
-    };
-  }, [authUser, reloadCounter]);
-
-  useEffect(() => {
-    if (!authUser?.emailVerified || activeSection !== "teams") return;
-
-    let cancelled = false;
     const loadTeams = async () => {
       setTeamsLoading(true);
       setTeamsError("");
       try {
-        const token = await authUser.getIdToken();
+        const token = await getActiveIdToken();
         const response = await fetch("/api/admin/free-access-teams", {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
@@ -660,34 +1120,34 @@ export function AdminDashboard() {
       }
     };
 
+    void loadAppConfig();
     void loadTeams();
     return () => {
       cancelled = true;
     };
-  }, [activeSection, authUser, reloadCounter]);
+  }, [authUser, getActiveIdToken, reloadCounter]);
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setLoginError("");
     setBusy(true);
     try {
-      await signInWithEmailAndPassword(getClientAuth(), email.trim(), password);
+      const auth = await getEphemeralClientAuth();
+      authRef.current = auth;
+      lastActivityRef.current = Date.now();
+      setRemainingSeconds(Math.floor(INACTIVITY_TIMEOUT_MS / 1000));
+      await signInWithEmailAndPassword(auth, email.trim(), password);
       setPassword("");
       setShowPassword(false);
     } catch (error) {
-      setLoginError(
-        error instanceof Error ? error.message : "Sign-in failed.",
-      );
+      setLoginError(error instanceof Error ? error.message : "Sign-in failed.");
     } finally {
       setBusy(false);
     }
   }
 
   async function handleSignOut() {
-    await signOut(getClientAuth());
-    setSelectedUser(null);
-    setPassword("");
-    setShowPassword(false);
+    await expireAndSignOut();
   }
 
   async function resendVerificationEmail() {
@@ -718,8 +1178,9 @@ export function AdminDashboard() {
     setVerificationMessage("");
     try {
       await reload(authUser);
+      await getActiveIdToken();
       await authUser.getIdToken(true);
-      if (!getClientAuth().currentUser?.emailVerified) {
+      if (!authRef.current?.currentUser?.emailVerified) {
         setVerificationMessage(
           "Firebase still reports this email as unverified. Open the verification link before checking again.",
         );
@@ -735,12 +1196,37 @@ export function AdminDashboard() {
     }
   }
 
+  async function copySelectedUid() {
+    if (!selectedUser) return;
+    try {
+      await navigator.clipboard.writeText(selectedUser.uid);
+      setCopiedUid(true);
+      window.setTimeout(() => setCopiedUid(false), 1800);
+    } catch {
+      setActionError("Could not copy UID to clipboard.");
+    }
+  }
+
   async function updateActivation(active: boolean) {
     if (!authUser || !selectedUser) return;
+    const displayLabel = selectedUser.email || selectedUser.uid;
     if (
       active &&
+      selectedUser.hasTeamAccess &&
       !window.confirm(
-        `Activate Tapflow access for ${selectedUser.email} through ${expiresOn}?`,
+        `${displayLabel} already has free access through ${selectedUser.teams
+          .filter((t) => t.isActive)
+          .map((t) => t.name)
+          .join(", ")}. Grant manual VIP override through ${expiresOn} anyway?`,
+      )
+    ) {
+      return;
+    }
+    if (
+      active &&
+      !selectedUser.hasTeamAccess &&
+      !window.confirm(
+        `Activate manual VIP access for ${displayLabel} through ${expiresOn}?`,
       )
     ) {
       return;
@@ -748,7 +1234,11 @@ export function AdminDashboard() {
     if (
       !active &&
       !window.confirm(
-        `Deactivate Tapflow access for ${selectedUser.email}? This does not cancel Google Play billing.`,
+        `Revoke manual/subscription VIP access for ${displayLabel}? This does not cancel Google Play billing${
+          selectedUser.hasTeamAccess
+            ? " and does not remove their free-access team membership"
+            : ""
+        }.`,
       )
     ) {
       return;
@@ -758,7 +1248,7 @@ export function AdminDashboard() {
     setActionError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch(
         `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/activation`,
         {
@@ -772,20 +1262,33 @@ export function AdminDashboard() {
       );
       const result = await responseJson<{ message: string }>(response);
       setNotice(result.message);
-      setSelectedUser((previous) =>
-        previous
-          ? {
-              ...previous,
-              isActive: active,
-              subscription: {
-                planTitle: "Tapflow VIP Pro (Manual Activation)",
-                planId: "tapflow_manual_subscription",
-                expiryDate: active ? `${expiresOn}T23:59:59.999Z` : null,
-                status: active ? "active" : "revoked",
-              },
-            }
-          : previous,
-      );
+      setSelectedUser((previous) => {
+        if (!previous) return previous;
+        const hasTeam = previous.teams.some((team) => team.isActive);
+        const accessType: AccessType =
+          active && hasTeam
+            ? "manual+team"
+            : active
+              ? "manual"
+              : hasTeam
+                ? "team"
+                : "free";
+        return {
+          ...previous,
+          isActive: active || hasTeam,
+          hasSubscriptionAccess: active,
+          isManualGrant: active,
+          hasTeamAccess: hasTeam,
+          hasDuplicateAccess: active && hasTeam,
+          accessType,
+          subscription: {
+            planTitle: "Tapflow VIP Pro (Manual Activation)",
+            planId: "tapflow_manual_subscription",
+            expiryDate: active ? `${expiresOn}T23:59:59.999Z` : null,
+            status: active ? "active" : "revoked",
+          },
+        };
+      });
       setCursor(null);
       setReloadCounter((value) => value + 1);
     } catch (error) {
@@ -830,7 +1333,7 @@ export function AdminDashboard() {
     setAutomationsError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch(
         `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/automations/${encodeURIComponent(automationId)}`,
         {
@@ -878,7 +1381,7 @@ export function AdminDashboard() {
     setAutomationsError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch(
         `/api/admin/users/${encodeURIComponent(selectedUser.uid)}/automations/${encodeURIComponent(automation.id)}`,
         {
@@ -912,7 +1415,7 @@ export function AdminDashboard() {
     setActionError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch("/api/admin/app-config", {
         method: "PATCH",
         headers: {
@@ -944,7 +1447,7 @@ export function AdminDashboard() {
     setTeamsError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch("/api/admin/free-access-teams", {
         method: "POST",
         headers: {
@@ -976,21 +1479,24 @@ export function AdminDashboard() {
     action: "addMember" | "removeMember" | "setActive",
     member?: string,
     isActive?: boolean,
+    label?: string,
   ): Promise<boolean> {
     if (!authUser) return false;
+    const displayTarget = label || member || "";
     const confirmation =
       action === "addMember"
-        ? `Approve ${member} for free Tapflow Pro access through ${team.name}?`
+        ? `Add ${displayTarget} to ${team.name} for free Tapflow Pro access?`
         : action === "removeMember"
-          ? `Remove ${member} from ${team.name} and revoke team access?`
+          ? `Remove ${displayTarget} from ${team.name} and revoke team access?`
           : `${isActive ? "Activate" : "Deactivate"} ${team.name}? This changes access for all team members.`;
     if (!window.confirm(confirmation)) return false;
 
     setTeamActionId(team.id);
     setTeamsError("");
+    setActionError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch(
         `/api/admin/free-access-teams/${encodeURIComponent(team.id)}`,
         {
@@ -1007,35 +1513,22 @@ export function AdminDashboard() {
         message: string;
       }>(response);
       setTeams((previous) =>
-        previous.map((item) =>
-          item.id === team.id ? result.team : item,
-        ),
+        previous.map((item) => (item.id === team.id ? result.team : item)),
       );
       setNotice(result.message);
+      setCursor(null);
+      setReloadCounter((value) => value + 1);
       return true;
     } catch (error) {
-      setTeamsError(
+      const msg =
         error instanceof Error
           ? error.message
-          : "Could not update the free-access team.",
-      );
+          : "Could not update the free-access team.";
+      setTeamsError(msg);
+      if (activeSection === "accounts") setActionError(msg);
       return false;
     } finally {
       setTeamActionId("");
-    }
-  }
-
-  async function addFreeAccessTeamMember(
-    event: FormEvent<HTMLFormElement>,
-    team: FreeAccessTeam,
-  ) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const formData = new FormData(form);
-    const member = String(formData.get("member") ?? "").trim();
-    if (!member) return;
-    if (await updateFreeAccessTeam(team, "addMember", member)) {
-      form.reset();
     }
   }
 
@@ -1057,7 +1550,7 @@ export function AdminDashboard() {
     setActionError("");
     setNotice("");
     try {
-      const token = await authUser.getIdToken();
+      const token = await getActiveIdToken();
       const response = await fetch(
         `/api/admin/users/${encodeURIComponent(selectedUser.uid)}`,
         {
@@ -1087,15 +1580,33 @@ export function AdminDashboard() {
     }
   }
 
+  if (!authReady) {
+    return (
+      <main className="login-shell">
+        <section className="login-card" style={{ textAlign: "center" }}>
+          <div className="brand-mark" style={{ margin: "0 auto 16px" }}>
+            T
+          </div>
+          <p className="muted" style={{ margin: 0 }}>
+            Preparing secure session…
+          </p>
+        </section>
+      </main>
+    );
+  }
+
   if (!authUser) {
     return (
       <main className="login-shell">
         <section className="login-card">
-          <div className="brand-mark">T</div>
+          <div className="login-header">
+            <div className="brand-mark">T</div>
+            <span className="security-badge">3-min Idle Expiry</span>
+          </div>
           <p className="eyebrow">TAPFLOW OPERATIONS</p>
-          <h1>Admin portal</h1>
+          <h1>Admin Console</h1>
           <p className="muted">
-            Sign in with an authorized, verified Firebase admin account.
+            Sign in with an authorized, verified Firebase administrator account.
           </p>
           {configurationError && (
             <p className="alert error">{configurationError}</p>
@@ -1106,6 +1617,7 @@ export function AdminDashboard() {
               Admin email
               <input
                 autoComplete="username"
+                placeholder="admin@tapflow.app"
                 required
                 type="email"
                 value={email}
@@ -1118,6 +1630,7 @@ export function AdminDashboard() {
                 <input
                   autoComplete="current-password"
                   id="admin-password"
+                  placeholder="Enter your password"
                   required
                   type={showPassword ? "text" : "password"}
                   value={password}
@@ -1149,783 +1662,1571 @@ export function AdminDashboard() {
               </div>
             </label>
             <button disabled={busy || Boolean(configurationError)}>
-              {busy ? "Signing in…" : "Sign in"}
+              {busy ? "Signing in…" : "Sign in to Console"}
             </button>
           </form>
           <p className="footnote">
-            Admin access is checked again by the server for every operation.
+            Fresh sign-in is required on every visit. Sessions expire
+            automatically after 3 minutes of inactivity.
           </p>
         </section>
       </main>
     );
   }
 
+  const totalWithAccess = stats?.totalWithAccess ?? 0;
+  const proRate =
+    stats && stats.totalUsers > 0
+      ? Math.round((totalWithAccess / stats.totalUsers) * 100)
+      : 0;
+  const liveMessageCount =
+    (messageStatus(priceChangeConfig).status === "active" ? 1 : 0) +
+    (messageStatus(announcementConfig).status === "active" ? 1 : 0);
+  const uniqueTeamMemberCount = new Set(
+    teams.flatMap((team) => team.members.map((member) => member.uid)),
+  ).size;
+  const activeTeamCount = teams.filter((team) => team.isActive).length;
+  const sessionExpiringSoon = remainingSeconds <= INACTIVITY_WARNING_SECONDS;
+
+  const navItems: {
+    section: DashboardSection;
+    label: string;
+    badge: string;
+  }[] = [
+    {
+      section: "accounts",
+      label: "Accounts",
+      badge: stats ? String(stats.totalUsers) : String(users.length),
+    },
+    {
+      section: "messages",
+      label: "In-app messages",
+      badge: String(liveMessageCount),
+    },
+    {
+      section: "teams",
+      label: "Free access teams",
+      badge: String(teams.length),
+    },
+  ];
+
+  const sectionMeta: Record<
+    DashboardSection,
+    { title: string; subtitle: string }
+  > = {
+    accounts: {
+      title: "Accounts & Entitlements",
+      subtitle:
+        "Inspect registrations, sign-in activity, receipts, scripts, team grants, and manual VIP overrides.",
+    },
+    messages: {
+      title: "In-App Messages",
+      subtitle:
+        "Schedule live banners and promo notices rendered inside the Tapflow Android app.",
+    },
+    teams: {
+      title: "Free Access Teams",
+      subtitle:
+        "Grant or revoke complimentary Pro access with duplicate-access checks and member registration details.",
+    },
+  };
+
+  const selectedBadge = selectedUser
+    ? accessBadgeInfo(selectedUser.accessType)
+    : null;
+  const availableTeamsForSelected = selectedUser
+    ? teams.filter(
+        (team) => !selectedUser.teams.some((assigned) => assigned.id === team.id),
+      )
+    : [];
+
   return (
-    <main className="dashboard-shell">
-      <header className="topbar">
-        <div className="brand">
+    <div className="admin-frame">
+      <aside className="sidebar" aria-label="Primary navigation">
+        <div className="sidebar-brand">
           <div className="brand-mark small">T</div>
           <div>
             <strong>Tapflow</strong>
-            <span>Admin portal</span>
+            <span>Operations Console</span>
           </div>
         </div>
-        <div className="admin-identity">
-          <span>{authUser.email}</span>
-          <button className="button-secondary" onClick={handleSignOut}>
+
+        <nav className="sidebar-nav" role="tablist" aria-label="Admin sections">
+          {navItems.map(({ section, label, badge }) => (
+            <button
+              aria-controls={`${section}-panel`}
+              aria-selected={activeSection === section}
+              className={
+                activeSection === section ? "nav-item selected" : "nav-item"
+              }
+              id={`${section}-tab`}
+              key={section}
+              onClick={() => setActiveSection(section)}
+              role="tab"
+              type="button"
+            >
+              <span className="nav-item-label">
+                <SectionIcon section={section} />
+                <span>{label}</span>
+              </span>
+              <span className="nav-badge">{badge}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="admin-profile-chip">
+            <div className="avatar-circle">
+              {initialsFor(authUser.email ?? "AD")}
+            </div>
+            <div className="admin-profile-meta">
+              <strong>{authUser.email}</strong>
+              <span>
+                {authUser.emailVerified ? "Verified Admin" : "Unverified"}
+              </span>
+            </div>
+          </div>
+          <button
+            className="button-secondary button-sm"
+            onClick={() => void handleSignOut()}
+            type="button"
+          >
             Sign out
           </button>
         </div>
-      </header>
+      </aside>
 
-      <section className="page-heading">
-        <div>
-          <p className="eyebrow">TAPFLOW OPERATIONS</p>
-          <h1>Admin dashboard</h1>
-          <p className="muted">
-            Manage accounts, customer messages, and complimentary access from one place.
-          </p>
-        </div>
-      </section>
-
-      {!authUser.emailVerified && (
-        <section className="panel" aria-live="polite">
-          <h2>Verify your admin email</h2>
-          <p className="muted">
-            Firebase reports {authUser.email || "this account"} as unverified.
-            Verify the address to access the admin portal.
-          </p>
-          <div className="activation-form">
-            <button disabled={busy} onClick={resendVerificationEmail}>
-              Resend verification email
-            </button>
-            <button
-              className="button-secondary"
-              disabled={busy}
-              onClick={refreshVerificationStatus}
+      <main className="dashboard-main">
+        <header className="topbar">
+          <div className="topbar-title">
+            <h1>{sectionMeta[activeSection].title}</h1>
+            <p>{sectionMeta[activeSection].subtitle}</p>
+          </div>
+          <div className="topbar-actions">
+            <span
+              className={`session-timer ${sessionExpiringSoon ? "warning" : ""}`}
+              title="Automatically signs out after 3 minutes of inactivity"
             >
-              I verified it — check again
+              Session {formatCountdown(remainingSeconds)}
+            </span>
+            <span className="live-indicator">
+              <span className="live-dot" />
+              Firebase Live
+            </span>
+            <button
+              className="button-secondary button-sm"
+              disabled={busy || statsLoading}
+              onClick={() => {
+                setCursor(null);
+                setReloadCounter((value) => value + 1);
+              }}
+              type="button"
+            >
+              Refresh data
             </button>
           </div>
-          {verificationMessage && (
-            <p className="alert success">{verificationMessage}</p>
-          )}
-        </section>
-      )}
+        </header>
 
-      <nav className="dashboard-tabs" role="tablist" aria-label="Admin sections">
-        {(
-          [
-            ["accounts", "Accounts"],
-            ["messages", "Messages"],
-            ["teams", "Free access teams"],
-          ] as const
-        ).map(([section, label]) => (
-          <button
-            aria-controls={`${section}-panel`}
-            aria-selected={activeSection === section}
-            className={activeSection === section ? "dashboard-tab selected" : "dashboard-tab"}
-            id={`${section}-tab`}
-            key={section}
-            onClick={() => setActiveSection(section)}
-            role="tab"
-            type="button"
-          >
-            {label}
-          </button>
-        ))}
-      </nav>
+        <div className="mobile-tabs" role="tablist" aria-label="Mobile sections">
+          {navItems.map(({ section, label, badge }) => (
+            <button
+              aria-selected={activeSection === section}
+              className={
+                activeSection === section ? "nav-item selected" : "nav-item"
+              }
+              key={section}
+              onClick={() => setActiveSection(section)}
+              role="tab"
+              type="button"
+            >
+              <span>{label}</span>
+              <span className="nav-badge">{badge}</span>
+            </button>
+          ))}
+        </div>
 
-      {activeSection === "accounts" && (
-        <section id="accounts-panel" role="tabpanel" aria-labelledby="accounts-tab">
-          <section className="stat-grid" aria-label="Account totals">
-            <article className="stat-card">
-              <span>Total accounts</span>
-              <strong>{statsLoading ? "…" : stats?.totalUsers ?? "—"}</strong>
-            </article>
-            <article className="stat-card">
-              <span>Active subscriptions</span>
-              <strong>
-                {statsLoading ? "…" : stats?.activeSubscriptions ?? "—"}
-              </strong>
-            </article>
-          </section>
-          {statsError && (
-            <div className="alert error stats-error" role="alert">
-              <span>{statsError}</span>
+        {!authUser.emailVerified && (
+          <section className="panel" aria-live="polite">
+            <h2>Verify your admin email</h2>
+            <p className="muted">
+              Firebase reports {authUser.email || "this account"} as unverified.
+              Verify the address to unlock administrator endpoints.
+            </p>
+            <div className="preset-row">
+              <button disabled={busy} onClick={resendVerificationEmail}>
+                Resend verification email
+              </button>
               <button
                 className="button-secondary"
-                onClick={() => setReloadCounter((value) => value + 1)}
-                type="button"
+                disabled={busy}
+                onClick={refreshVerificationStatus}
               >
-                Retry totals
+                I verified it — check again
               </button>
             </div>
-          )}
-          {actionError && <p className="alert error">{actionError}</p>}
-          {notice && <p className="alert success">{notice}</p>}
-
-          <section className="workspace">
-        <div className="users-panel panel">
-          <div className="panel-heading">
-            <div>
-              <h2>{activeOnly ? "Active subscriptions" : "All accounts"}</h2>
-              <p className="muted">
-                {activeOnly
-                  ? "Current entitlements and unexpired subscriptions."
-                  : "Account profiles from Firebase."}
+            {verificationMessage && (
+              <p className="alert success" style={{ marginTop: 14 }}>
+                {verificationMessage}
               </p>
-            </div>
-            <button
-              className="button-secondary"
-              onClick={() => {
-                setActiveOnly((value) => !value);
-                setCursor(null);
-              }}
-            >
-              {activeOnly ? "All accounts" : "View subscribers"}
-            </button>
-          </div>
-          <label className="search-field">
-            <span>Search by email</span>
-            <input
-              type="search"
-              placeholder="name@example.com"
-              value={queryInput}
-              onChange={(event) => setQueryInput(event.target.value)}
-            />
-          </label>
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Account</th>
-                  <th>Access</th>
-                  <th>Plan</th>
-                  <th>Expires</th>
-                </tr>
-              </thead>
-              <tbody>
-                {users.map((item) => (
-                  <tr
-                    className={
-                      selectedUser?.uid === item.uid ? "selected-row" : ""
-                    }
-                    key={item.uid}
-                    onClick={() => setSelectedUser(item)}
-                  >
-                    <td>
-                      <strong>{item.displayName || item.email || "Unnamed user"}</strong>
-                      <span className="table-secondary">{item.email}</span>
-                    </td>
-                    <td>
-                      <span
-                        className={`status-pill ${item.isActive ? "active" : "inactive"}`}
-                      >
-                        {item.isActive ? "Active" : "Free"}
-                      </span>
-                    </td>
-                    <td>{item.subscription?.planTitle ?? "—"}</td>
-                    <td>{formatDate(item.subscription?.expiryDate ?? null)}</td>
-                  </tr>
-                ))}
-                {!busy && users.length === 0 && (
-                  <tr>
-                    <td colSpan={4} className="empty-row">
-                      No matching accounts found.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <div className="table-footer">
-            <span>{busy ? "Loading accounts…" : `${users.length} shown`}</span>
-            <button
-              className="button-secondary"
-              disabled={!nextCursor || busy}
-              onClick={() => setCursor(nextCursor)}
-            >
-              Load more
-            </button>
-          </div>
-        </div>
-
-        <aside className="detail-panel panel">
-          {selectedUser ? (
-            <>
-              <p className="eyebrow">ACCOUNT DETAILS</p>
-              <h2>{selectedUser.displayName || "Tapflow user"}</h2>
-              <p className="muted break-word">{selectedUser.email || "No email recorded"}</p>
-              <dl className="detail-list">
-                <div>
-                  <dt>Firebase UID</dt>
-                  <dd className="break-word">{selectedUser.uid}</dd>
-                </div>
-                <div>
-                  <dt>Last active</dt>
-                  <dd>{formatDate(selectedUser.lastActiveAt)}</dd>
-                </div>
-                <div>
-                  <dt>Current plan</dt>
-                  <dd>{selectedUser.subscription?.planTitle ?? "No active plan"}</dd>
-                </div>
-                <div>
-                  <dt>Subscription status</dt>
-                  <dd>{selectedUser.subscription?.status ?? "Free"}</dd>
-                </div>
-                <div>
-                  <dt>Expiry</dt>
-                  <dd>{formatDate(selectedUser.subscription?.expiryDate ?? null)}</dd>
-                </div>
-              </dl>
-              <section className="account-data-section">
-                <h3>Payment history</h3>
-                {paymentHistoryLoading && (
-                  <p className="muted">Loading payment history…</p>
-                )}
-                {paymentHistoryError && (
-                  <p className="alert error">{paymentHistoryError}</p>
-                )}
-                {!paymentHistoryLoading &&
-                  !paymentHistoryError &&
-                  paymentHistory.length === 0 && (
-                    <p className="muted">No payment history was found.</p>
-                  )}
-                {paymentHistory.length > 0 && (
-                  <div className="account-data-list">
-                    {paymentHistory.map((payment) => (
-                      <article key={payment.id} className="account-data-card">
-                        <div className="account-data-heading">
-                          <strong>{payment.plan}</strong>
-                          <span>{payment.amount}</span>
-                        </div>
-                        <span>
-                          {payment.paymentMethod} · {payment.status}
-                        </span>
-                        <span>{formatDate(payment.purchasedAt)}</span>
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </section>
-              <section className="account-data-section">
-                <h3>Saved automations</h3>
-                <p className="muted">
-                  Edit or delete settings here; changes sync to the app when it
-                  reconnects. Touch coordinates stay on the user’s device.
-                  Starting or stopping an automation remotely is not available.
-                </p>
-                {automationsLoading && (
-                  <p className="muted">Loading saved automations…</p>
-                )}
-                {automationsError && (
-                  <p className="alert error">{automationsError}</p>
-                )}
-                {!automationsLoading &&
-                  !automationsError &&
-                  automations.length === 0 && (
-                    <p className="muted">
-                      No saved automations found. They appear after the user
-                      opens the app while signed in.
-                    </p>
-                  )}
-                {automations.length > 0 && (
-                  <div className="account-data-list">
-                    {automations.map((automation) => (
-                      <article
-                        key={automation.id}
-                        className="account-data-card"
-                      >
-                        <div className="account-data-heading">
-                          <strong>{automation.name}</strong>
-                          <span>
-                            {automation.tapPointCount} touch point
-                            {automation.tapPointCount === 1 ? "" : "s"}
-                          </span>
-                        </div>
-                        <span>
-                          {automation.clickType ?? "Unknown action"} ·{" "}
-                          {automation.clickButton ?? "Unknown gesture"}
-                        </span>
-                        <span>
-                          Interval:{" "}
-                          {automation.clickIntervalValue === null
-                            ? "—"
-                            : `${automation.clickIntervalValue} ${automation.clickIntervalUnit ?? ""}`}
-                          {" · "}
-                          Stop: {automation.stopCondition ?? "—"}
-                        </span>
-                        <span>{formatDate(automation.updatedAt)}</span>
-                        <details className="automation-edit">
-                          <summary>Edit settings</summary>
-                          <form
-                            className="automation-edit-form"
-                            onSubmit={(event) =>
-                              updateAutomation(event, automation.id)
-                            }
-                          >
-                            <label>
-                              Name
-                              <input
-                                name="name"
-                                defaultValue={automation.name}
-                                maxLength={80}
-                                required
-                              />
-                            </label>
-                            <label>
-                              Click interval
-                              <input
-                                name="clickIntervalValue"
-                                type="number"
-                                min={1}
-                                max={60000}
-                                defaultValue={automation.clickIntervalValue ?? 100}
-                                required
-                              />
-                            </label>
-                            <label>
-                              Interval unit
-                              <select
-                                name="clickIntervalUnit"
-                                defaultValue={
-                                  automation.clickIntervalUnit ?? "milliseconds"
-                                }
-                              >
-                                <option value="milliseconds">Milliseconds</option>
-                                <option value="seconds">Seconds</option>
-                                <option value="minutes">Minutes</option>
-                              </select>
-                            </label>
-                            <label>
-                              Action
-                              <select
-                                name="clickType"
-                                defaultValue={automation.clickType ?? "singleTap"}
-                              >
-                                <option value="singleTap">Single tap</option>
-                                <option value="doubleTap">Double tap</option>
-                                <option value="longPress">Long press</option>
-                              </select>
-                            </label>
-                            <label>
-                              Gesture
-                              <select
-                                name="clickButton"
-                                defaultValue={automation.clickButton ?? "tap"}
-                              >
-                                <option value="tap">Tap</option>
-                                <option value="swipeUp">Swipe up</option>
-                                <option value="swipeDown">Swipe down</option>
-                                <option value="swipeLeft">Swipe left</option>
-                                <option value="swipeRight">Swipe right</option>
-                              </select>
-                            </label>
-                            <label>
-                              Long press duration
-                              <input
-                                name="longPressDurationValue"
-                                type="number"
-                                min={1}
-                                max={60000}
-                                defaultValue={
-                                  automation.longPressDurationValue ?? 500
-                                }
-                                required
-                              />
-                            </label>
-                            <label>
-                              Long press unit
-                              <select
-                                name="longPressDurationUnit"
-                                defaultValue={
-                                  automation.longPressDurationUnit ??
-                                  "milliseconds"
-                                }
-                              >
-                                <option value="milliseconds">Milliseconds</option>
-                                <option value="seconds">Seconds</option>
-                                <option value="minutes">Minutes</option>
-                              </select>
-                            </label>
-                            <label>
-                              Stop condition
-                              <select
-                                name="stopCondition"
-                                defaultValue={automation.stopCondition ?? "manual"}
-                              >
-                                <option value="manual">Manual</option>
-                                <option value="afterClicks">After clicks</option>
-                                <option value="afterDuration">After duration</option>
-                              </select>
-                            </label>
-                            <label>
-                              Stop after clicks
-                              <input
-                                name="stopAfterClicks"
-                                type="number"
-                                min={1}
-                                max={1000000}
-                                defaultValue={automation.stopAfterClicks ?? 100}
-                                required
-                              />
-                            </label>
-                            <label>
-                              Stop after duration
-                              <input
-                                name="stopAfterDurationValue"
-                                type="number"
-                                min={1}
-                                max={1000000}
-                                defaultValue={
-                                  automation.stopAfterDurationValue ?? 30
-                                }
-                                required
-                              />
-                            </label>
-                            <label>
-                              Stop duration unit
-                              <select
-                                name="stopAfterDurationUnit"
-                                defaultValue={
-                                  automation.stopAfterDurationUnit ?? "seconds"
-                                }
-                              >
-                                <option value="milliseconds">Milliseconds</option>
-                                <option value="seconds">Seconds</option>
-                                <option value="minutes">Minutes</option>
-                              </select>
-                            </label>
-                            <label>
-                              Activation
-                              <select
-                                name="activationMode"
-                                defaultValue={automation.activationMode ?? "toggle"}
-                              >
-                                <option value="toggle">Toggle</option>
-                                <option value="holdToRun">Hold to run</option>
-                              </select>
-                            </label>
-                            <label>
-                              Max runtime (seconds)
-                              <input
-                                name="maxRuntimeSeconds"
-                                type="number"
-                                min={1}
-                                max={3600}
-                                defaultValue={automation.maxRuntimeSeconds ?? 3600}
-                                required
-                              />
-                            </label>
-                            <label>
-                              Start countdown (seconds)
-                              <input
-                                name="startCountdown"
-                                type="number"
-                                min={0}
-                                max={60}
-                                defaultValue={automation.startCountdown ?? 3}
-                                required
-                              />
-                            </label>
-                            <div className="automation-edit-actions">
-                              <button
-                                disabled={automationActionId === automation.id}
-                              >
-                                {automationActionId === automation.id
-                                  ? "Saving…"
-                                  : "Save automation"}
-                              </button>
-                              <button
-                                className="button-danger"
-                                type="button"
-                                disabled={automationActionId === automation.id}
-                                onClick={() => deleteAutomation(automation)}
-                              >
-                                Delete automation
-                              </button>
-                            </div>
-                          </form>
-                        </details>
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </section>
-              <div className="activation-form">
-                <label>
-                  Set access expiry
-                  <input
-                    type="date"
-                    min={new Date().toISOString().slice(0, 10)}
-                    value={expiresOn}
-                    onChange={(event) => setExpiresOn(event.target.value)}
-                  />
-                </label>
-                <button
-                  disabled={busy || !expiresOn}
-                  onClick={() => updateActivation(true)}
-                >
-                  Activate until this date
-                </button>
-                <button
-                  className="button-danger"
-                  disabled={busy || !selectedUser.isActive}
-                  onClick={() => updateActivation(false)}
-                >
-                  Deactivate Tapflow access
-                </button>
-                <p className="footnote">
-                  This changes Tapflow access only. It does not create, refund,
-                  or cancel a Google Play purchase.
-                </p>
-              </div>
-              <details className="delete-account">
-                <summary>Delete account and data</summary>
-                <p>
-                  Permanently deletes the Firebase account, profile, and
-                  account data. Non-payment records are removed; paid receipts
-                  are retained without account identifiers. This cannot cancel
-                  or refund Google Play billing, or erase saved automations
-                  and app-lock data stored on the user&apos;s device. Deploy the
-                  updated Firestore rules before using this action.
-                </p>
-                <label>
-                  Type this Firebase UID to confirm
-                  <input
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={deletionConfirmation}
-                    onChange={(event) =>
-                      setDeletionConfirmation(event.target.value)
-                    }
-                  />
-                </label>
-                <button
-                  className="button-danger"
-                  disabled={
-                    busy || deletionConfirmation !== selectedUser.uid
-                  }
-                  onClick={deleteAccount}
-                >
-                  Permanently delete account
-                </button>
-              </details>
-            </>
-          ) : (
-            <div className="detail-empty">
-              <div className="detail-icon">↗</div>
-              <h2>Select an account</h2>
-              <p className="muted">
-                Account details and manual activation controls will appear here.
-              </p>
-            </div>
-          )}
-        </aside>
+            )}
           </section>
-        </section>
-      )}
+        )}
 
-      {activeSection === "messages" && (
-        <section
-          className="panel app-config-panel"
-          id="messages-panel"
-          role="tabpanel"
-          aria-labelledby="messages-tab"
-        >
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">CUSTOMER COMMUNICATIONS</p>
-              <h2>In-app messages</h2>
-              <p className="muted">
-                Write, schedule, preview, and manage the messages shown in Tapflow.
-                These are in-app messages, not push notifications.
-              </p>
+        <section className="stat-grid" aria-label="System overview metrics">
+          <article className="stat-card">
+            <div className="stat-top">
+              <span>Total accounts</span>
+              <span className="eyebrow" style={{ margin: 0 }}>
+                USERS
+              </span>
             </div>
-          </div>
-          {appConfigError && <p className="alert error">{appConfigError}</p>}
-          {notice && <p className="alert success">{notice}</p>}
-          {appConfigLoading ? (
-            <p className="muted">Loading message settings…</p>
-          ) : (
-            <div className="app-config-grid">
-              {(
-                [
-                  ["priceChange", "Price-change banner", priceChangeConfig],
-                  ["announcement", "Announcement", announcementConfig],
-                ] as const
-              ).map(([kind, title, config]) => {
-                const status = messageStatus(config);
-                return (
-                  <section className="message-card" key={kind}>
-                    <div className="message-card-heading">
-                      <h3>{title}</h3>
-                      <span className={`status-pill ${status.status}`}>
-                        {status.label}
-                      </span>
-                    </div>
-                    <article className="message-preview">
-                      <span className="eyebrow">APP PREVIEW</span>
-                      <strong>{config.title || "Your message title"}</strong>
-                      <p>
-                        {config.message || "Your message will appear here when saved."}
-                      </p>
-                      {kind === "priceChange" && config.buttonText && (
-                        <span className="preview-button">{config.buttonText}</span>
-                      )}
-                    </article>
-                    <AppMessageEditor
-                      title={kind === "priceChange" ? "price-change banner" : "announcement"}
-                      kind={kind}
-                      config={config}
-                      saving={appConfigSaving === kind}
-                      onChange={
-                        kind === "priceChange"
-                          ? setPriceChangeConfig
-                          : setAnnouncementConfig
-                      }
-                      onSave={saveAppConfig}
-                    />
-                  </section>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
+            <strong>
+              {statsLoading ? "…" : (stats?.totalUsers ?? "—")}
+            </strong>
+            <span className="stat-sub">Registered Firebase profiles</span>
+          </article>
 
-      {activeSection === "teams" && (
-        <section
-          className="panel teams-panel"
-          id="teams-panel"
-          role="tabpanel"
-          aria-labelledby="teams-tab"
-        >
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">COMPLIMENTARY ACCESS</p>
-              <h2>Free access teams</h2>
-              <p className="muted">
-                Create teams and grant or remove Tapflow Pro access by Firebase
-                account email or UID. Team changes apply while the app is online.
-              </p>
+          <article className="stat-card green">
+            <div className="stat-top">
+              <span>Active access</span>
+              <span className="status-pill active">{proRate}% rate</span>
             </div>
-          </div>
-          {teamsError && <p className="alert error">{teamsError}</p>}
-          {notice && <p className="alert success">{notice}</p>}
-          <form className="create-team-form" onSubmit={createFreeAccessTeam}>
-            <label>
-              New team name
-              <input
-                name="teamName"
-                maxLength={80}
-                placeholder="e.g. Community Partners"
-                required
+            <strong>{statsLoading ? "…" : totalWithAccess}</strong>
+            <div className="progress-track" aria-hidden="true">
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.min(100, proRate)}%` }}
               />
-            </label>
-            <button disabled={teamSaving}>
-              {teamSaving ? "Creating…" : "Create team"}
+            </div>
+            <span className="stat-sub">
+              {stats
+                ? `${stats.activeSubscriptions} paid/manual · ${stats.teamAccessUsers} team${
+                    stats.overlapUsers > 0
+                      ? ` · ${stats.overlapUsers} overlap`
+                      : ""
+                  }`
+                : "Deduplicated Pro & team users"}
+            </span>
+          </article>
+
+          <article className="stat-card sky">
+            <div className="stat-top">
+              <span>In-app banners</span>
+              <span
+                className={`status-pill ${liveMessageCount > 0 ? "active" : "inactive"}`}
+              >
+                {liveMessageCount > 0 ? "Live" : "Idle"}
+              </span>
+            </div>
+            <strong>{appConfigLoading ? "…" : `${liveMessageCount} / 2`}</strong>
+            <span className="stat-sub">Price notice &amp; announcement</span>
+          </article>
+
+          <article className="stat-card amber">
+            <div className="stat-top">
+              <span>Access teams</span>
+              <span className="status-pill active">
+                {activeTeamCount} active
+              </span>
+            </div>
+            <strong>{teamsLoading ? "…" : teams.length}</strong>
+            <span className="stat-sub">
+              {uniqueTeamMemberCount} unique member
+              {uniqueTeamMemberCount === 1 ? "" : "s"}
+            </span>
+          </article>
+        </section>
+
+        {statsError && (
+          <div className="alert error" role="alert">
+            <span>{statsError}</span>
+            <button
+              className="button-secondary button-sm"
+              onClick={() => setReloadCounter((value) => value + 1)}
+              type="button"
+            >
+              Retry totals
             </button>
-          </form>
-          {teamsLoading ? (
-            <p className="muted">Loading teams…</p>
-          ) : teams.length === 0 ? (
-            <p className="empty-panel">No free-access teams yet.</p>
-          ) : (
-            <div className="team-list">
-              {teams.map((team) => (
-                <article className="team-card" key={team.id}>
-                  <div className="team-card-heading">
-                    <div>
-                      <h3>{team.name}</h3>
-                      <span className="table-secondary">
-                        {team.members.length} member
-                        {team.members.length === 1 ? "" : "s"}
-                      </span>
-                    </div>
-                    <div className="team-card-actions">
-                      <span
-                        className={`status-pill ${team.isActive ? "active" : "inactive"}`}
-                      >
-                        {team.isActive ? "Active" : "Inactive"}
-                      </span>
+          </div>
+        )}
+
+        {activeSection === "accounts" && (
+          <section
+            id="accounts-panel"
+            role="tabpanel"
+            aria-labelledby="accounts-tab"
+          >
+            {actionError && <p className="alert error">{actionError}</p>}
+
+            <section className="workspace">
+              <div className="users-panel panel">
+                <div className="panel-heading">
+                  <div>
+                    <h2>
+                      {statusFilter === "all"
+                        ? "User directory"
+                        : statusFilter === "active"
+                          ? "Users with access"
+                          : statusFilter === "team"
+                            ? "Free-access team members"
+                            : "Free accounts"}
+                    </h2>
+                    <p className="muted">
+                      {statusFilter === "all"
+                        ? "Select any account row to inspect registration details, teams, receipts, or scripts."
+                        : "Filtered view of the currently loaded page. Click Load more for additional pages."}
+                    </p>
+                  </div>
+                  <div
+                    className="filter-pills"
+                    role="group"
+                    aria-label="Account filter"
+                  >
+                    {(
+                      [
+                        ["all", "All"],
+                        ["active", "With access"],
+                        ["team", "Team free"],
+                        ["free", "Free"],
+                      ] as const
+                    ).map(([value, label]) => (
                       <button
-                        className="button-secondary"
-                        disabled={teamActionId === team.id}
-                        onClick={() =>
-                          updateFreeAccessTeam(
-                            team,
-                            "setActive",
-                            undefined,
-                            !team.isActive,
-                          )
+                        className={
+                          statusFilter === value
+                            ? "filter-pill active"
+                            : "filter-pill"
                         }
+                        key={value}
+                        onClick={() => {
+                          setStatusFilter(value);
+                          setCursor(null);
+                        }}
                         type="button"
                       >
-                        {team.isActive ? "Deactivate team" : "Activate team"}
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="search-box">
+                  <svg
+                    aria-hidden="true"
+                    fill="none"
+                    height="16"
+                    stroke="currentColor"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    viewBox="0 0 24 24"
+                    width="16"
+                  >
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="m21 21-4.3-4.3" />
+                  </svg>
+                  <input
+                    aria-label="Search accounts by email"
+                    type="search"
+                    placeholder="Search by email prefix (e.g. john@)…"
+                    value={queryInput}
+                    onChange={(event) => setQueryInput(event.target.value)}
+                  />
+                  {queryInput && (
+                    <button
+                      aria-label="Clear search"
+                      className="search-clear"
+                      onClick={() => setQueryInput("")}
+                      type="button"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Account</th>
+                        <th>Access</th>
+                        <th>Plan / Team</th>
+                        <th>Registered</th>
+                        <th>Expires</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {busy && users.length === 0
+                        ? Array.from({ length: 5 }).map((_, idx) => (
+                            <tr key={`skeleton-${idx}`}>
+                              <td>
+                                <div
+                                  className="skeleton-bar"
+                                  style={{ width: "75%" }}
+                                />
+                              </td>
+                              <td>
+                                <div
+                                  className="skeleton-bar"
+                                  style={{ width: 68 }}
+                                />
+                              </td>
+                              <td>
+                                <div
+                                  className="skeleton-bar"
+                                  style={{ width: "65%" }}
+                                />
+                              </td>
+                              <td>
+                                <div
+                                  className="skeleton-bar"
+                                  style={{ width: "70%" }}
+                                />
+                              </td>
+                              <td>
+                                <div
+                                  className="skeleton-bar"
+                                  style={{ width: "65%" }}
+                                />
+                              </td>
+                            </tr>
+                          ))
+                        : users.map((item) => {
+                            const badge = accessBadgeInfo(item.accessType);
+                            const primary = userPrimaryLabel(
+                              item.displayName,
+                              item.email,
+                              item.uid,
+                            );
+                            const secondary = userSecondaryLabel(
+                              item.displayName,
+                              item.email,
+                              item.uid,
+                            );
+                            const activeTeamNames = item.teams
+                              .filter((team) => team.isActive)
+                              .map((team) => team.name);
+
+                            return (
+                              <tr
+                                className={
+                                  selectedUser?.uid === item.uid
+                                    ? "selected-row"
+                                    : ""
+                                }
+                                key={item.uid}
+                                onClick={() => setSelectedUser(item)}
+                              >
+                                <td>
+                                  <div className="account-cell">
+                                    <span className="avatar-circle">
+                                      {initialsFor(primary)}
+                                    </span>
+                                    <span className="account-cell-text">
+                                      <strong title={primary}>{primary}</strong>
+                                      <span className="table-secondary">
+                                        {secondary}
+                                      </span>
+                                    </span>
+                                  </div>
+                                </td>
+                                <td>
+                                  <span
+                                    className={`status-pill ${badge.className}`}
+                                    title={badge.detail}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                </td>
+                                <td>
+                                  {item.hasSubscriptionAccess ? (
+                                    <>
+                                      <span>
+                                        {item.subscription?.planTitle ??
+                                          "Tapflow VIP Pro"}
+                                      </span>
+                                      {activeTeamNames.length > 0 && (
+                                        <span className="table-secondary text-amber">
+                                          + Team: {activeTeamNames.join(", ")}
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : activeTeamNames.length > 0 ? (
+                                    <span>{activeTeamNames.join(", ")}</span>
+                                  ) : (
+                                    "—"
+                                  )}
+                                </td>
+                                <td
+                                  title={
+                                    item.registeredAt
+                                      ? new Date(item.registeredAt).toISOString()
+                                      : undefined
+                                  }
+                                >
+                                  <span>{formatDate(item.registeredAt)}</span>
+                                  {item.registeredAt && (
+                                    <span className="table-secondary">
+                                      {formatRelativeTime(item.registeredAt)}
+                                    </span>
+                                  )}
+                                </td>
+                                <td>
+                                  {item.hasTeamAccess &&
+                                  !item.hasSubscriptionAccess
+                                    ? "While in team"
+                                    : formatDate(
+                                        item.subscription?.expiryDate ?? null,
+                                      )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      {!busy && users.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="empty-row">
+                            No matching accounts found.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="table-footer">
+                  <span>
+                    {busy ? "Loading accounts…" : `${users.length} loaded`}
+                  </span>
+                  <button
+                    className="button-secondary button-sm"
+                    disabled={!nextCursor || busy}
+                    onClick={() => setCursor(nextCursor)}
+                    type="button"
+                  >
+                    Load more accounts
+                  </button>
+                </div>
+              </div>
+
+              <aside className="detail-panel panel">
+                {selectedUser && selectedBadge ? (
+                  <>
+                    <div className="inspector-header">
+                      <div className="inspector-user">
+                        <div className="avatar-circle">
+                          {initialsFor(
+                            userPrimaryLabel(
+                              selectedUser.displayName,
+                              selectedUser.email,
+                              selectedUser.uid,
+                            ),
+                          )}
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <p className="eyebrow" style={{ marginBottom: 2 }}>
+                            ACCOUNT INSPECTOR
+                          </p>
+                          <h2 className="break-word" style={{ marginBottom: 0 }}>
+                            {selectedUser.displayName || "Tapflow user"}
+                          </h2>
+                          <span className="table-secondary">
+                            {selectedUser.email || "No email recorded"}
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className={`status-pill ${selectedBadge.className}`}
+                        title={selectedBadge.detail}
+                      >
+                        {selectedBadge.label}
+                      </span>
+                    </div>
+
+                    <div className="uid-row">
+                      <code title={selectedUser.uid}>{selectedUser.uid}</code>
+                      <button
+                        className="button-secondary button-sm"
+                        onClick={() => void copySelectedUid()}
+                        type="button"
+                      >
+                        {copiedUid ? "Copied!" : "Copy UID"}
                       </button>
                     </div>
-                  </div>
-                  <FreeAccessMemberSearch
-                    authUser={authUser}
-                    busy={teamActionId === team.id}
-                    onApprove={(selectedTeam, uid) =>
-                      updateFreeAccessTeam(selectedTeam, "addMember", uid)
-                    }
-                    team={team}
-                  />
-                  <form
-                    className="add-team-member-form"
-                    onSubmit={(event) => addFreeAccessTeamMember(event, team)}
-                  >
-                    <label>
-                      Or add directly by email or Firebase UID
-                      <input
-                        autoComplete="off"
-                        name="member"
-                        placeholder="member@example.com or Firebase UID"
-                        required
-                      />
-                    </label>
-                    <button disabled={teamActionId === team.id} type="submit">
-                      Add member
-                    </button>
-                  </form>
-                  {team.members.length > 0 && (
-                    <ul className="team-member-list">
-                      {team.members.map((member) => (
-                        <li key={member.uid}>
-                          <span className="team-member-identity">
-                            <strong>
-                              {member.displayName || member.email || "Firebase user"}
-                            </strong>
-                            <code>{member.email || member.uid}</code>
-                          </span>
+
+                    <div
+                      className="inspector-tabs"
+                      role="tablist"
+                      aria-label="Account detail tabs"
+                    >
+                      {(
+                        [
+                          ["overview", "Overview"],
+                          ["payments", `Payments (${paymentHistory.length})`],
+                          ["automations", `Scripts (${automations.length})`],
+                        ] as const
+                      ).map(([tab, label]) => (
+                        <button
+                          aria-selected={inspectorTab === tab}
+                          className={
+                            inspectorTab === tab
+                              ? "inspector-tab active"
+                              : "inspector-tab"
+                          }
+                          key={tab}
+                          onClick={() => setInspectorTab(tab)}
+                          role="tab"
+                          type="button"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {inspectorTab === "overview" && (
+                      <>
+                        {selectedUser.hasDuplicateAccess && (
+                          <div className="alert warning">
+                            <span>
+                              Overlapping access: this user has both{" "}
+                              {selectedUser.isManualGrant
+                                ? "a manual VIP grant"
+                                : "an active subscription"}{" "}
+                              and free-access team membership.
+                            </span>
+                          </div>
+                        )}
+
+                        <dl className="detail-list">
+                          <div>
+                            <dt>Registered at</dt>
+                            <dd
+                              title={
+                                selectedUser.registeredAt
+                                  ? new Date(
+                                      selectedUser.registeredAt,
+                                    ).toISOString()
+                                  : undefined
+                              }
+                            >
+                              {formatDate(selectedUser.registeredAt)}
+                              {selectedUser.registeredAt && (
+                                <span className="detail-sub">
+                                  {formatRelativeTime(selectedUser.registeredAt)}
+                                </span>
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Last sign-in</dt>
+                            <dd
+                              title={
+                                selectedUser.lastSignInAt
+                                  ? new Date(
+                                      selectedUser.lastSignInAt,
+                                    ).toISOString()
+                                  : undefined
+                              }
+                            >
+                              {formatDate(selectedUser.lastSignInAt)}
+                              {selectedUser.lastSignInAt && (
+                                <span className="detail-sub">
+                                  {formatRelativeTime(selectedUser.lastSignInAt)}
+                                </span>
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Last active (app)</dt>
+                            <dd>{formatDate(selectedUser.lastActiveAt)}</dd>
+                          </div>
+                          <div>
+                            <dt>Email status</dt>
+                            <dd>
+                              <span
+                                className={`status-pill compact ${selectedUser.emailVerified ? "active" : "inactive"}`}
+                              >
+                                {selectedUser.emailVerified
+                                  ? "Verified"
+                                  : "Unverified"}
+                              </span>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Sign-in method</dt>
+                            <dd>
+                              {selectedUser.providers.length > 0
+                                ? selectedUser.providers
+                                    .map(formatProvider)
+                                    .join(", ")
+                                : "—"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Auth account</dt>
+                            <dd>
+                              {!selectedUser.authExists
+                                ? "Missing in Auth"
+                                : selectedUser.disabled
+                                  ? "Disabled"
+                                  : "Active"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Access source</dt>
+                            <dd>{selectedBadge.detail}</dd>
+                          </div>
+                          <div>
+                            <dt>Current plan</dt>
+                            <dd>
+                              {selectedUser.hasSubscriptionAccess
+                                ? (selectedUser.subscription?.planTitle ??
+                                  "Tapflow VIP Pro")
+                                : selectedUser.hasTeamAccess
+                                  ? "Complimentary team Pro"
+                                  : "No active plan"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Subscription status</dt>
+                            <dd>
+                              {selectedUser.subscription?.status ??
+                                (selectedUser.hasTeamAccess
+                                  ? "team_access"
+                                  : "Free")}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Expiry</dt>
+                            <dd>
+                              {selectedUser.hasTeamAccess &&
+                              !selectedUser.hasSubscriptionAccess
+                                ? "While in active team"
+                                : formatDate(
+                                    selectedUser.subscription?.expiryDate ??
+                                      null,
+                                  )}
+                            </dd>
+                          </div>
+                        </dl>
+
+                        <div className="inspector-section">
+                          <div className="inspector-section-head">
+                            <h3>Free-access teams</h3>
+                            <span className="table-secondary">
+                              {selectedUser.teams.length} assigned
+                            </span>
+                          </div>
+                          {selectedUser.teams.length > 0 ? (
+                            <ul className="inspector-team-list">
+                              {selectedUser.teams.map((assignedTeam) => {
+                                const fullTeam = teams.find(
+                                  (team) => team.id === assignedTeam.id,
+                                );
+                                return (
+                                  <li key={assignedTeam.id}>
+                                    <span>
+                                      <strong>{assignedTeam.name}</strong>
+                                      <span
+                                        className={`status-pill compact ${assignedTeam.isActive ? "active" : "inactive"}`}
+                                      >
+                                        {assignedTeam.isActive
+                                          ? "Active"
+                                          : "Inactive"}
+                                      </span>
+                                    </span>
+                                    {fullTeam && (
+                                      <button
+                                        className="button-danger button-sm"
+                                        disabled={teamActionId === fullTeam.id}
+                                        onClick={() =>
+                                          void updateFreeAccessTeam(
+                                            fullTeam,
+                                            "removeMember",
+                                            selectedUser.uid,
+                                            undefined,
+                                            selectedUser.email ||
+                                              selectedUser.uid,
+                                          )
+                                        }
+                                        type="button"
+                                      >
+                                        Remove
+                                      </button>
+                                    )}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          ) : (
+                            <p
+                              className="muted"
+                              style={{ margin: 0, fontSize: "0.8rem" }}
+                            >
+                              Not in any free-access team.
+                            </p>
+                          )}
+                          {availableTeamsForSelected.length > 0 && (
+                            <div className="inspector-team-add">
+                              <select
+                                aria-label="Choose a team to add this user to"
+                                value={inspectorTeamId}
+                                onChange={(event) =>
+                                  setInspectorTeamId(event.target.value)
+                                }
+                              >
+                                <option value="">Add to a team…</option>
+                                {availableTeamsForSelected.map((team) => (
+                                  <option key={team.id} value={team.id}>
+                                    {team.name}
+                                    {team.isActive ? "" : " (Inactive)"}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                className="button-secondary button-sm"
+                                disabled={
+                                  !inspectorTeamId ||
+                                  teamActionId === inspectorTeamId
+                                }
+                                onClick={() => {
+                                  const targetTeam =
+                                    availableTeamsForSelected.find(
+                                      (team) => team.id === inspectorTeamId,
+                                    );
+                                  if (!targetTeam) return;
+                                  void updateFreeAccessTeam(
+                                    targetTeam,
+                                    "addMember",
+                                    selectedUser.uid,
+                                    undefined,
+                                    selectedUser.email || selectedUser.uid,
+                                  ).then((ok) => {
+                                    if (ok) setInspectorTeamId("");
+                                  });
+                                }}
+                                type="button"
+                              >
+                                Add
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="activation-form">
+                          {selectedUser.hasTeamAccess && (
+                            <p className="inline-warning">
+                              This user already has free access via{" "}
+                              <strong>
+                                {selectedUser.teams
+                                  .filter((team) => team.isActive)
+                                  .map((team) => team.name)
+                                  .join(", ")}
+                              </strong>
+                              . Only grant manual VIP if you need a separate
+                              override.
+                            </p>
+                          )}
+                          <label>
+                            Manual VIP expiry date
+                            <input
+                              type="date"
+                              min={new Date().toISOString().slice(0, 10)}
+                              value={expiresOn}
+                              onChange={(event) =>
+                                setExpiresOn(event.target.value)
+                              }
+                            />
+                          </label>
+                          <div className="preset-row">
+                            {[
+                              [7, "+7d"],
+                              [30, "+30d"],
+                              [90, "+90d"],
+                              [365, "+1y"],
+                            ].map(([days, label]) => (
+                              <button
+                                className="preset-chip"
+                                key={label}
+                                onClick={() =>
+                                  setExpiresOn(dateDaysFromNow(Number(days)))
+                                }
+                                type="button"
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
                           <button
-                            className="button-danger"
-                            disabled={teamActionId === team.id}
-                            onClick={() =>
-                              updateFreeAccessTeam(
-                                team,
-                                "removeMember",
-                                member.uid,
-                              )
-                            }
+                            disabled={busy || !expiresOn}
+                            onClick={() => void updateActivation(true)}
                             type="button"
                           >
-                            Remove
+                            {selectedUser.hasTeamAccess
+                              ? `Grant manual VIP override until ${expiresOn}`
+                              : `Activate VIP until ${expiresOn}`}
                           </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </article>
-              ))}
+                          <button
+                            className="button-danger"
+                            disabled={
+                              busy || !selectedUser.hasSubscriptionAccess
+                            }
+                            onClick={() => void updateActivation(false)}
+                            type="button"
+                          >
+                            Revoke manual / subscription VIP
+                          </button>
+                          <p className="footnote">
+                            Grants VIP in Tapflow database immediately; users can
+                            tap Restore Purchases inside the app to sync.
+                          </p>
+                        </div>
+
+                        <details className="delete-account">
+                          <summary>Danger zone: Delete account</summary>
+                          <p>
+                            Permanently deletes the Firebase account, profile,
+                            and non-payment records. Paid receipts remain
+                            anonymized. Does not cancel Google Play billing.
+                          </p>
+                          <label>
+                            Type Firebase UID to confirm
+                            <input
+                              autoComplete="off"
+                              placeholder={selectedUser.uid}
+                              spellCheck={false}
+                              value={deletionConfirmation}
+                              onChange={(event) =>
+                                setDeletionConfirmation(event.target.value)
+                              }
+                            />
+                          </label>
+                          <button
+                            className="button-danger"
+                            disabled={
+                              busy || deletionConfirmation !== selectedUser.uid
+                            }
+                            onClick={() => void deleteAccount()}
+                            type="button"
+                          >
+                            Permanently delete account
+                          </button>
+                        </details>
+                      </>
+                    )}
+
+                    {inspectorTab === "payments" && (
+                      <div>
+                        {paymentHistoryLoading && (
+                          <p className="muted">Loading payment history…</p>
+                        )}
+                        {paymentHistoryError && (
+                          <p className="alert error">{paymentHistoryError}</p>
+                        )}
+                        {!paymentHistoryLoading &&
+                          !paymentHistoryError &&
+                          paymentHistory.length === 0 && (
+                            <p className="empty-panel">
+                              No payment receipts found for this account.
+                            </p>
+                          )}
+                        {paymentHistory.length > 0 && (
+                          <div className="account-data-list">
+                            {paymentHistory.map((payment) => (
+                              <article
+                                key={payment.id}
+                                className="account-data-card"
+                              >
+                                <div className="account-data-heading">
+                                  <strong>{payment.plan}</strong>
+                                  <span>{payment.amount}</span>
+                                </div>
+                                <span>
+                                  {payment.paymentMethod} · {payment.status}
+                                </span>
+                                <span>{formatDate(payment.purchasedAt)}</span>
+                              </article>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {inspectorTab === "automations" && (
+                      <div className="account-data-list">
+                        <p className="muted" style={{ marginBottom: 4 }}>
+                          Changes sync to the user&apos;s app on reconnect;
+                          touch points remain local on device.
+                        </p>
+                        {automationsLoading && (
+                          <p className="muted">Loading saved automations…</p>
+                        )}
+                        {automationsError && (
+                          <p className="alert error">{automationsError}</p>
+                        )}
+                        {!automationsLoading &&
+                          !automationsError &&
+                          automations.length === 0 && (
+                            <p className="empty-panel">
+                              No synced automations for this account yet.
+                            </p>
+                          )}
+                        {automations.map((automation) => (
+                          <article
+                            key={automation.id}
+                            className="account-data-card"
+                          >
+                            <div className="account-data-heading">
+                              <strong>{automation.name}</strong>
+                              <span>
+                                {automation.tapPointCount} touch point
+                                {automation.tapPointCount === 1 ? "" : "s"}
+                              </span>
+                            </div>
+                            <span>
+                              {automation.clickType ?? "Unknown action"} ·{" "}
+                              {automation.clickButton ?? "Unknown gesture"}
+                            </span>
+                            <span>
+                              Interval:{" "}
+                              {automation.clickIntervalValue === null
+                                ? "—"
+                                : `${automation.clickIntervalValue} ${automation.clickIntervalUnit ?? ""}`}
+                              {" · "}Stop: {automation.stopCondition ?? "—"}
+                            </span>
+                            <span>{formatDate(automation.updatedAt)}</span>
+                            <details className="automation-edit">
+                              <summary>Edit script settings</summary>
+                              <form
+                                className="automation-edit-form"
+                                onSubmit={(event) =>
+                                  updateAutomation(event, automation.id)
+                                }
+                              >
+                                <label>
+                                  Name
+                                  <input
+                                    name="name"
+                                    defaultValue={automation.name}
+                                    maxLength={80}
+                                    required
+                                  />
+                                </label>
+                                <label>
+                                  Click interval
+                                  <input
+                                    name="clickIntervalValue"
+                                    type="number"
+                                    min={1}
+                                    max={60000}
+                                    defaultValue={
+                                      automation.clickIntervalValue ?? 100
+                                    }
+                                    required
+                                  />
+                                </label>
+                                <label>
+                                  Interval unit
+                                  <select
+                                    name="clickIntervalUnit"
+                                    defaultValue={
+                                      automation.clickIntervalUnit ??
+                                      "milliseconds"
+                                    }
+                                  >
+                                    <option value="milliseconds">
+                                      Milliseconds
+                                    </option>
+                                    <option value="seconds">Seconds</option>
+                                    <option value="minutes">Minutes</option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Action
+                                  <select
+                                    name="clickType"
+                                    defaultValue={
+                                      automation.clickType ?? "singleTap"
+                                    }
+                                  >
+                                    <option value="singleTap">Single tap</option>
+                                    <option value="doubleTap">Double tap</option>
+                                    <option value="longPress">Long press</option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Gesture
+                                  <select
+                                    name="clickButton"
+                                    defaultValue={
+                                      automation.clickButton ?? "tap"
+                                    }
+                                  >
+                                    <option value="tap">Tap</option>
+                                    <option value="swipeUp">Swipe up</option>
+                                    <option value="swipeDown">Swipe down</option>
+                                    <option value="swipeLeft">Swipe left</option>
+                                    <option value="swipeRight">
+                                      Swipe right
+                                    </option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Long press duration
+                                  <input
+                                    name="longPressDurationValue"
+                                    type="number"
+                                    min={1}
+                                    max={60000}
+                                    defaultValue={
+                                      automation.longPressDurationValue ?? 500
+                                    }
+                                    required
+                                  />
+                                </label>
+                                <label>
+                                  Long press unit
+                                  <select
+                                    name="longPressDurationUnit"
+                                    defaultValue={
+                                      automation.longPressDurationUnit ??
+                                      "milliseconds"
+                                    }
+                                  >
+                                    <option value="milliseconds">
+                                      Milliseconds
+                                    </option>
+                                    <option value="seconds">Seconds</option>
+                                    <option value="minutes">Minutes</option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Stop condition
+                                  <select
+                                    name="stopCondition"
+                                    defaultValue={
+                                      automation.stopCondition ?? "manual"
+                                    }
+                                  >
+                                    <option value="manual">Manual</option>
+                                    <option value="afterClicks">
+                                      After clicks
+                                    </option>
+                                    <option value="afterDuration">
+                                      After duration
+                                    </option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Stop after clicks
+                                  <input
+                                    name="stopAfterClicks"
+                                    type="number"
+                                    min={1}
+                                    max={1000000}
+                                    defaultValue={
+                                      automation.stopAfterClicks ?? 100
+                                    }
+                                    required
+                                  />
+                                </label>
+                                <label>
+                                  Stop after duration
+                                  <input
+                                    name="stopAfterDurationValue"
+                                    type="number"
+                                    min={1}
+                                    max={1000000}
+                                    defaultValue={
+                                      automation.stopAfterDurationValue ?? 30
+                                    }
+                                    required
+                                  />
+                                </label>
+                                <label>
+                                  Stop duration unit
+                                  <select
+                                    name="stopAfterDurationUnit"
+                                    defaultValue={
+                                      automation.stopAfterDurationUnit ??
+                                      "seconds"
+                                    }
+                                  >
+                                    <option value="milliseconds">
+                                      Milliseconds
+                                    </option>
+                                    <option value="seconds">Seconds</option>
+                                    <option value="minutes">Minutes</option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Activation
+                                  <select
+                                    name="activationMode"
+                                    defaultValue={
+                                      automation.activationMode ?? "toggle"
+                                    }
+                                  >
+                                    <option value="toggle">Toggle</option>
+                                    <option value="holdToRun">
+                                      Hold to run
+                                    </option>
+                                  </select>
+                                </label>
+                                <label>
+                                  Max runtime (sec)
+                                  <input
+                                    name="maxRuntimeSeconds"
+                                    type="number"
+                                    min={1}
+                                    max={3600}
+                                    defaultValue={
+                                      automation.maxRuntimeSeconds ?? 3600
+                                    }
+                                    required
+                                  />
+                                </label>
+                                <label>
+                                  Start countdown (sec)
+                                  <input
+                                    name="startCountdown"
+                                    type="number"
+                                    min={0}
+                                    max={60}
+                                    defaultValue={
+                                      automation.startCountdown ?? 3
+                                    }
+                                    required
+                                  />
+                                </label>
+                                <div className="automation-edit-actions">
+                                  <button
+                                    disabled={
+                                      automationActionId === automation.id
+                                    }
+                                  >
+                                    {automationActionId === automation.id
+                                      ? "Saving…"
+                                      : "Save automation"}
+                                  </button>
+                                  <button
+                                    className="button-danger"
+                                    type="button"
+                                    disabled={
+                                      automationActionId === automation.id
+                                    }
+                                    onClick={() => deleteAutomation(automation)}
+                                  >
+                                    Delete automation
+                                  </button>
+                                </div>
+                              </form>
+                            </details>
+                          </article>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="detail-empty">
+                    <div className="detail-icon">
+                      <SectionIcon section="accounts" />
+                    </div>
+                    <h2>Select a user account</h2>
+                    <p className="muted">
+                      Click any account row on the left to inspect registration
+                      time, sign-in activity, free-access teams, receipts,
+                      scripts, or manual VIP overrides.
+                    </p>
+                  </div>
+                )}
+              </aside>
+            </section>
+          </section>
+        )}
+
+        {activeSection === "messages" && (
+          <section
+            className="panel"
+            id="messages-panel"
+            role="tabpanel"
+            aria-labelledby="messages-tab"
+          >
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">CUSTOMER COMMUNICATIONS</p>
+                <h2>In-app messages &amp; promo banners</h2>
+                <p className="muted">
+                  Live preview updates as you type and renders at the top of the
+                  Tapflow Home screen.
+                </p>
+              </div>
             </div>
-          )}
-        </section>
-      )}
-    </main>
+            {appConfigError && <p className="alert error">{appConfigError}</p>}
+            {appConfigLoading ? (
+              <p className="muted">Loading message settings…</p>
+            ) : (
+              <div className="app-config-grid">
+                {(
+                  [
+                    ["priceChange", "Price-change banner", priceChangeConfig],
+                    ["announcement", "Announcement", announcementConfig],
+                  ] as const
+                ).map(([kind, title, config]) => {
+                  const status = messageStatus(config);
+                  return (
+                    <section className="message-card" key={kind}>
+                      <div className="message-card-heading">
+                        <h3>{title}</h3>
+                        <span className={`status-pill ${status.status}`}>
+                          {status.label}
+                        </span>
+                      </div>
+                      <article className="message-preview">
+                        <span className="eyebrow">MOBILE APP PREVIEW</span>
+                        <strong>{config.title || "Your message title"}</strong>
+                        <p>
+                          {config.message ||
+                            "Your message will appear here when saved."}
+                        </p>
+                        {kind === "priceChange" && config.buttonText && (
+                          <span className="preview-button">
+                            {config.buttonText}
+                          </span>
+                        )}
+                      </article>
+                      <AppMessageEditor
+                        title={
+                          kind === "priceChange"
+                            ? "price-change banner"
+                            : "announcement"
+                        }
+                        kind={kind}
+                        config={config}
+                        saving={appConfigSaving === kind}
+                        onChange={
+                          kind === "priceChange"
+                            ? setPriceChangeConfig
+                            : setAnnouncementConfig
+                        }
+                        onSave={saveAppConfig}
+                      />
+                    </section>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {activeSection === "teams" && (
+          <section
+            className="panel teams-panel"
+            id="teams-panel"
+            role="tabpanel"
+            aria-labelledby="teams-tab"
+          >
+            <div className="panel-heading">
+              <div>
+                <p className="eyebrow">COMPLIMENTARY ACCESS</p>
+                <h2>Free access teams</h2>
+                <p className="muted">
+                  Members of an active team automatically appear as{" "}
+                  <strong>Team Free</strong> in Accounts. Overlapping paid or
+                  manual grants are flagged automatically.
+                </p>
+              </div>
+            </div>
+            {teamsError && <p className="alert error">{teamsError}</p>}
+            <form className="create-team-form" onSubmit={createFreeAccessTeam}>
+              <label>
+                New team name
+                <input
+                  name="teamName"
+                  maxLength={80}
+                  placeholder="e.g. Community Partners"
+                  required
+                />
+              </label>
+              <button disabled={teamSaving}>
+                {teamSaving ? "Creating…" : "Create team"}
+              </button>
+            </form>
+            {teamsLoading ? (
+              <p className="muted">Loading teams…</p>
+            ) : teams.length === 0 ? (
+              <p className="empty-panel">No free-access teams yet.</p>
+            ) : (
+              <div className="team-list">
+                {teams.map((team) => (
+                  <article className="team-card" key={team.id}>
+                    <div className="team-card-heading">
+                      <div>
+                        <h3>{team.name}</h3>
+                        <span className="table-secondary">
+                          {team.members.length} member
+                          {team.members.length === 1 ? "" : "s"}
+                          {team.createdAt
+                            ? ` · Created ${formatDate(team.createdAt)}`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="team-card-actions">
+                        <span
+                          className={`status-pill ${team.isActive ? "active" : "inactive"}`}
+                        >
+                          {team.isActive ? "Active" : "Inactive"}
+                        </span>
+                        <button
+                          className="button-secondary button-sm"
+                          disabled={teamActionId === team.id}
+                          onClick={() =>
+                            void updateFreeAccessTeam(
+                              team,
+                              "setActive",
+                              undefined,
+                              !team.isActive,
+                            )
+                          }
+                          type="button"
+                        >
+                          {team.isActive ? "Deactivate team" : "Activate team"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <TeamMemberAdder
+                      busy={teamActionId === team.id}
+                      getToken={getActiveIdToken}
+                      onAdd={(selectedTeam, member, label) =>
+                        updateFreeAccessTeam(
+                          selectedTeam,
+                          "addMember",
+                          member,
+                          undefined,
+                          label,
+                        )
+                      }
+                      team={team}
+                    />
+
+                    {team.members.length > 0 ? (
+                      <ul className="team-member-list">
+                        {team.members.map((member) => {
+                          const primary = userPrimaryLabel(
+                            member.displayName,
+                            member.email,
+                            member.uid,
+                          );
+                          const secondary = userSecondaryLabel(
+                            member.displayName,
+                            member.email,
+                            member.uid,
+                          );
+                          return (
+                            <li key={member.uid}>
+                              <div className="team-member-left">
+                                <span className="avatar-circle small">
+                                  {initialsFor(primary)}
+                                </span>
+                                <div className="team-member-identity">
+                                  <div className="team-member-title-row">
+                                    <strong>{primary}</strong>
+                                    <span
+                                      className={`status-pill compact ${member.emailVerified ? "active" : "inactive"}`}
+                                    >
+                                      {member.emailVerified
+                                        ? "Verified"
+                                        : "Unverified"}
+                                    </span>
+                                    {member.hasSubscriptionAccess && (
+                                      <span className="status-pill compact overlap">
+                                        Also{" "}
+                                        {member.isManualGrant
+                                          ? "Manual VIP"
+                                          : "Paid VIP"}
+                                      </span>
+                                    )}
+                                    {member.otherTeams.length > 0 && (
+                                      <span className="status-pill compact team">
+                                        Also in:{" "}
+                                        {member.otherTeams
+                                          .map((t) => t.name)
+                                          .join(", ")}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <code>{secondary}</code>
+                                  <div className="team-member-dates">
+                                    <span
+                                      title={
+                                        member.registeredAt
+                                          ? new Date(
+                                              member.registeredAt,
+                                            ).toISOString()
+                                          : undefined
+                                      }
+                                    >
+                                      Registered: {formatDate(member.registeredAt)}
+                                      {member.registeredAt
+                                        ? ` (${formatRelativeTime(member.registeredAt)})`
+                                        : ""}
+                                    </span>
+                                    <span>
+                                      Last sign-in:{" "}
+                                      {formatDate(member.lastSignInAt)}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                              <button
+                                className="button-danger button-sm"
+                                disabled={teamActionId === team.id}
+                                onClick={() =>
+                                  void updateFreeAccessTeam(
+                                    team,
+                                    "removeMember",
+                                    member.uid,
+                                    undefined,
+                                    member.email || primary,
+                                  )
+                                }
+                                type="button"
+                              >
+                                Remove
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : (
+                      <p
+                        className="muted"
+                        style={{ margin: 0, fontSize: "0.82rem" }}
+                      >
+                        No members in this team yet. Search or paste an email or
+                        UID above to add one.
+                      </p>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {notice && (
+          <div className="toast-banner success" role="status" aria-live="polite">
+            <span>{notice}</span>
+            <button
+              aria-label="Dismiss notification"
+              className="toast-close"
+              onClick={() => setNotice("")}
+              type="button"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </main>
+    </div>
   );
 }

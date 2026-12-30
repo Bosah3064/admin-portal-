@@ -1,14 +1,17 @@
 import { FieldValue } from "firebase-admin/firestore";
-import { AdminApiError, withAdmin } from "@/lib/admin-server";
+import { AdminApiError, loadTeamsIndex, withAdmin } from "@/lib/admin-server";
 import { serializeFreeAccessTeam } from "@/lib/free-access-teams";
 
 export async function GET(request: Request) {
-  return withAdmin(request, async ({ db }) => {
-    const snapshot = await db.collection("free_access_teams").get();
+  return withAdmin(request, async ({ auth, db }) => {
+    const { teamDocs, teamsByUid } = await loadTeamsIndex(db);
     return {
       teams: await Promise.all(
-        snapshot.docs.map((document) =>
-          serializeFreeAccessTeam(db, document.id, document.data()),
+        teamDocs.map((teamDoc) =>
+          serializeFreeAccessTeam(db, teamDoc.id, teamDoc.data, {
+            auth,
+            teamsByUid,
+          }),
         ),
       ),
     };
@@ -16,7 +19,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  return withAdmin(request, async ({ db, email: actorEmail }) => {
+  return withAdmin(request, async ({ auth, db, email: actorEmail }) => {
     let body: Record<string, unknown>;
     try {
       const parsed: unknown = await request.json();
@@ -53,11 +56,16 @@ export async function POST(request: Request) {
     await batch.commit();
 
     return {
-      team: await serializeFreeAccessTeam(db, teamRef.id, {
-        name,
-        is_active: true,
-        member_uids: [],
-      }),
+      team: await serializeFreeAccessTeam(
+        db,
+        teamRef.id,
+        {
+          name,
+          is_active: true,
+          member_uids: [],
+        },
+        { auth },
+      ),
       message: `Created the ${name} team.`,
     };
   });

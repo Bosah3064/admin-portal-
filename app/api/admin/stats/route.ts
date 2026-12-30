@@ -1,4 +1,10 @@
-import { AdminApiError, withAdmin } from "@/lib/admin-server";
+import type { QueryDocumentSnapshot } from "firebase-admin/firestore";
+import {
+  AdminApiError,
+  isTeamAccessSubscription,
+  loadTeamsIndex,
+  withAdmin,
+} from "@/lib/admin-server";
 
 export async function GET(request: Request) {
   return withAdmin(request, async ({ db }) => {
@@ -8,44 +14,73 @@ export async function GET(request: Request) {
       const gracePeriodStart = new Date(
         now.getTime() - 3 * 24 * 60 * 60 * 1000,
       ).toISOString();
-      const [usersSnapshot, currentSubscriptions, gracePeriodSubscriptions] =
-        await Promise.all([
-          db.collection("users").count().get(),
-          db
-            .collectionGroup("subscription")
-            .where("expiryDate", ">", nowIso)
-            .get(),
-          db
-            .collectionGroup("subscription")
-            .where("expiryDate", ">", gracePeriodStart)
-            .where("expiryDate", "<=", nowIso)
-            .get(),
-        ]);
-      const activeCurrentSubscriptionCount =
-        currentSubscriptions.docs.filter((subscription) => {
-          const status = subscription.get("status");
-          return (
-            typeof status !== "string" ||
-            (status.toLowerCase() !== "revoked" &&
-              status.toLowerCase() !== "inactive")
-          );
-        }).length;
-      const autoRenewingGracePeriodCount = gracePeriodSubscriptions.docs.filter(
-        (subscription) => {
-          const data = subscription.data();
-          const status =
-            typeof data.status === "string" ? data.status.toLowerCase() : "";
-          return (
-            data.isAutoRenewing === true &&
-            status !== "revoked" &&
-            status !== "inactive"
-          );
-        },
-      ).length;
+      const [
+        usersSnapshot,
+        currentSubscriptions,
+        gracePeriodSubscriptions,
+        { teamDocs },
+      ] = await Promise.all([
+        db.collection("users").count().get(),
+        db
+          .collectionGroup("subscription")
+          .where("expiryDate", ">", nowIso)
+          .get(),
+        db
+          .collectionGroup("subscription")
+          .where("expiryDate", ">", gracePeriodStart)
+          .where("expiryDate", "<=", nowIso)
+          .get(),
+        loadTeamsIndex(db),
+      ]);
+
+      const subscribedUids = new Set<string>();
+      const recordActiveSubscription = (
+        subscription: QueryDocumentSnapshot,
+        requireAutoRenew: boolean,
+      ) => {
+        const data = subscription.data() as Record<string, unknown>;
+        const status =
+          typeof data.status === "string" ? data.status.toLowerCase() : "";
+        if (status === "revoked" || status === "inactive") return;
+        if (requireAutoRenew && data.isAutoRenewing !== true) return;
+        if (isTeamAccessSubscription(data)) return;
+        const uid = subscription.ref.parent.parent?.id ?? subscription.ref.path;
+        subscribedUids.add(uid);
+      };
+
+      for (const subscription of currentSubscriptions.docs) {
+        recordActiveSubscription(subscription, false);
+      }
+      for (const subscription of gracePeriodSubscriptions.docs) {
+        recordActiveSubscription(subscription, true);
+      }
+
+      const teamAccessUids = new Set<string>();
+      for (const team of teamDocs) {
+        if (!team.summary.isActive) continue;
+        for (const uid of team.memberUids) {
+          teamAccessUids.add(uid);
+        }
+      }
+
+      const overlapUids = new Set<string>();
+      for (const uid of teamAccessUids) {
+        if (subscribedUids.has(uid)) {
+          overlapUids.add(uid);
+        }
+      }
+
+      const totalWithAccessUids = new Set([
+        ...subscribedUids,
+        ...teamAccessUids,
+      ]);
+
       return {
         totalUsers: usersSnapshot.data().count,
-        activeSubscriptions:
-          activeCurrentSubscriptionCount + autoRenewingGracePeriodCount,
+        activeSubscriptions: subscribedUids.size,
+        teamAccessUsers: teamAccessUids.size,
+        overlapUsers: overlapUids.size,
+        totalWithAccess: totalWithAccessUids.size,
       };
     } catch (error) {
       console.error("[tapflow-admin-api] Could not load dashboard stats:", error);

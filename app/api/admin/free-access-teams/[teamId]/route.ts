@@ -1,31 +1,44 @@
 import { FieldValue } from "firebase-admin/firestore";
-import type { Auth } from "firebase-admin/auth";
-import { AdminApiError, withAdmin } from "@/lib/admin-server";
+import type { Auth, UserRecord } from "firebase-admin/auth";
+import { AdminApiError, loadTeamsIndex, withAdmin } from "@/lib/admin-server";
 import { serializeFreeAccessTeam } from "@/lib/free-access-teams";
 
 type RouteContext = { params: Promise<{ teamId: string }> };
-type TeamAction = "addMember" | "removeMember" | "setActive";
 
-function isAuthUserNotFound(error: unknown) {
+function isAuthLookupError(error: unknown, codes: string[]) {
   return (
     error !== null &&
     typeof error === "object" &&
     "code" in error &&
-    error.code === "auth/user-not-found"
+    typeof error.code === "string" &&
+    codes.includes(error.code)
   );
 }
 
-async function resolveMemberUid(
+async function resolveMember(
   auth: Auth,
   input: string,
-) {
+): Promise<{ uid: string; label: string }> {
   try {
-    return input.includes("@")
-      ? (await auth.getUserByEmail(input.toLowerCase())).uid
-      : (await auth.getUser(input)).uid;
+    const user: UserRecord = input.includes("@")
+      ? await auth.getUserByEmail(input.toLowerCase())
+      : await auth.getUser(input);
+    return {
+      uid: user.uid,
+      label: user.email || user.displayName || user.uid,
+    };
   } catch (error) {
-    if (isAuthUserNotFound(error)) {
-      throw new AdminApiError("No Firebase account matches that email or UID.", 404);
+    if (
+      isAuthLookupError(error, [
+        "auth/user-not-found",
+        "auth/invalid-email",
+        "auth/invalid-uid",
+      ])
+    ) {
+      throw new AdminApiError(
+        "No Firebase account matches that email or UID.",
+        404,
+      );
     }
     throw error;
   }
@@ -66,9 +79,20 @@ export async function PATCH(request: Request, context: RouteContext) {
     const teamData = teamSnapshot.data() ?? {};
     const teamName =
       typeof teamData.name === "string" ? teamData.name : teamId;
+    const currentMembers = Array.isArray(teamData.member_uids)
+      ? [
+          ...new Set(
+            teamData.member_uids.filter(
+              (uid): uid is string => typeof uid === "string" && uid.length > 0,
+            ),
+          ),
+        ]
+      : [];
+
     let update: Record<string, unknown>;
     let auditAction: string;
     let memberUid: string | null = null;
+    let memberLabel = "";
     let nextIsActive = teamData.is_active !== false;
 
     if (action === "setActive") {
@@ -84,17 +108,37 @@ export async function PATCH(request: Request, context: RouteContext) {
       const memberInput =
         typeof body.member === "string" ? body.member.trim() : "";
       if (!memberInput || memberInput.length > 320) {
-        throw new AdminApiError("Provide a member email address or Firebase UID.", 400);
+        throw new AdminApiError(
+          "Provide a member email address or Firebase UID.",
+          400,
+        );
       }
-      const currentMembers = Array.isArray(teamData.member_uids)
-        ? teamData.member_uids.filter(
-            (uid): uid is string => typeof uid === "string",
-          )
-        : [];
-      memberUid =
-        action === "removeMember" && currentMembers.includes(memberInput)
-          ? memberInput
-          : await resolveMemberUid(auth, memberInput);
+      if (action === "removeMember" && currentMembers.includes(memberInput)) {
+        memberUid = memberInput;
+        try {
+          const user = await auth.getUser(memberInput);
+          memberLabel = user.email || user.displayName || memberInput;
+        } catch {
+          memberLabel = memberInput;
+        }
+      } else {
+        const resolved = await resolveMember(auth, memberInput);
+        memberUid = resolved.uid;
+        memberLabel = resolved.label;
+      }
+
+      if (action === "addMember" && currentMembers.includes(memberUid)) {
+        const { teamsByUid } = await loadTeamsIndex(db);
+        return {
+          alreadyMember: true,
+          team: await serializeFreeAccessTeam(db, teamId, teamData, {
+            auth,
+            teamsByUid,
+          }),
+          message: `${memberLabel} is already a member of ${teamName}.`,
+        };
+      }
+
       update = {
         member_uids:
           action === "addMember"
@@ -117,22 +161,18 @@ export async function PATCH(request: Request, context: RouteContext) {
       team_id: teamId,
       team_name: teamName,
       ...(memberUid ? { member_uid: memberUid } : {}),
+      ...(memberLabel ? { member_label: memberLabel } : {}),
       ...(action === "setActive" ? { is_active: body.isActive } : {}),
       created_at: FieldValue.serverTimestamp(),
     });
     await batch.commit();
 
-    const members = Array.isArray(teamData.member_uids)
-      ? teamData.member_uids.filter(
-          (uid): uid is string => typeof uid === "string",
-        )
-      : [];
     const nextMembers =
       action === "addMember" && memberUid
-        ? [...new Set([...members, memberUid])]
+        ? [...new Set([...currentMembers, memberUid])]
         : action === "removeMember" && memberUid
-          ? members.filter((uid) => uid !== memberUid)
-          : members;
+          ? currentMembers.filter((uid) => uid !== memberUid)
+          : currentMembers;
     const nextTeamData = {
       ...teamData,
       ...update,
@@ -140,13 +180,17 @@ export async function PATCH(request: Request, context: RouteContext) {
       member_uids: nextMembers,
     };
 
+    const { teamsByUid } = await loadTeamsIndex(db);
     return {
-      team: await serializeFreeAccessTeam(db, teamId, nextTeamData),
+      team: await serializeFreeAccessTeam(db, teamId, nextTeamData, {
+        auth,
+        teamsByUid,
+      }),
       message:
         action === "addMember"
-          ? `Added ${memberUid} to ${teamName}.`
+          ? `Added ${memberLabel} to ${teamName}.`
           : action === "removeMember"
-            ? `Removed ${memberUid} from ${teamName}.`
+            ? `Removed ${memberLabel} from ${teamName}.`
             : `The ${teamName} team is now ${body.isActive ? "active" : "inactive"}.`,
     };
   });

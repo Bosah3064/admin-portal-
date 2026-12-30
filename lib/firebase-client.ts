@@ -1,7 +1,14 @@
 "use client";
 
 import { getApp, getApps, initializeApp } from "firebase/app";
-import { getAuth } from "firebase/auth";
+import {
+  getAuth,
+  inMemoryPersistence,
+  setPersistence,
+  type Auth,
+} from "firebase/auth";
+
+let persistenceReady: Promise<Auth> | null = null;
 
 export function getClientAuth() {
   const config = {
@@ -23,4 +30,18 @@ export function getClientAuth() {
 
   const app = getApps().length > 0 ? getApp() : initializeApp(config);
   return getAuth(app);
+}
+
+/**
+ * Configures Firebase Auth to keep credentials strictly in memory so every
+ * page reload, new tab, or revisit requires signing in again.
+ */
+export async function getEphemeralClientAuth(): Promise<Auth> {
+  if (!persistenceReady) {
+    const auth = getClientAuth();
+    persistenceReady = setPersistence(auth, inMemoryPersistence).then(
+      () => auth,
+    );
+  }
+  return persistenceReady;
 }
